@@ -396,6 +396,68 @@ document.querySelector('#save-group').onclick = async () => {
 };
 document.querySelector('#reload').onclick = show;
 
+// Exercise the real bundled SDK controls, not a replacement select or service.
+// This only changes the synthetic page's view state, never skill files.
+document.querySelector('#test-filters').onclick = () => {
+  const doc = frame.contentDocument;
+  const assert = (ok, message) => { if (!ok) throw new Error(message); };
+  const rows = () => [...doc.querySelectorAll('.sk-list .sk-id')].map((node) => node.textContent);
+  const ids = buildData().skills.map((skill) => skill.id);
+  const select = (slot, id, keyboard = false) => {
+    const root = doc.querySelector(slot);
+    const trigger = root.querySelector('.oc-sdk-trigger');
+    trigger.click();
+    const option = root.querySelector(`[role="option"][id$="-${id}"]`);
+    assert(option, `missing ${slot}/${id}`);
+    const label = option.querySelector('.oc-sdk-option-label').textContent;
+    if (keyboard) {
+      const listbox = root.querySelector('[role="listbox"]');
+      const key = (value) => listbox.dispatchEvent(new frame.contentWindow.KeyboardEvent('keydown', { key: value, bubbles: true, cancelable: true }));
+      key('Home');
+      const index = [...listbox.children].indexOf(option);
+      for (let i = 0; i < index; i++) key('ArrowDown');
+      key('Enter');
+    } else option.click();
+    assert(trigger.getAttribute('aria-expanded') === 'false', `${slot}: popup did not close`);
+    assert(trigger.querySelector('.oc-sdk-trigger-value').textContent === label, `${slot}: selected label did not update`);
+    trigger.click();
+    assert(root.querySelector(`[role="option"][id$="-${id}"]`)?.getAttribute('aria-selected') === 'true', `${slot}: reopened selection is stale`);
+    root.querySelector('[role="listbox"]').dispatchEvent(new frame.contentWindow.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+  };
+  try {
+    assert(doc?.querySelector('.sk-skill'), 'wait for synthetic skills to load');
+    doc.querySelector('[data-group="all"]')?.click();
+    const search = doc.querySelector('.sk-search-slot input');
+    search.value = '';
+    search.dispatchEvent(new frame.contentWindow.Event('input', { bubbles: true }));
+    select('.sk-sort-slot', 'default');
+    for (let round = 0; round < 2; round++) {
+      for (const state of ['disabled', 'all', 'enabled', 'attention', 'all']) {
+        select('.sk-filter-slot', state, round === 1);
+        const expected = buildData().skills.filter((skill) => state === 'all' ||
+          (state === 'attention' ? skill.conflicts.length > 0 || skill.warnings.length > 0 || skill.state === 'conflict' : skill.state === state)).map((skill) => skill.id);
+        assert(JSON.stringify(rows()) === JSON.stringify(expected), `${state}: wrong filtered rows`);
+      }
+      select('.sk-sort-slot', 'tokens', round === 1);
+      const values = new Map(buildData().skills.map((skill) => [skill.id, skill.estimatedTokens]));
+      assert(rows().length === ids.length && rows().every((id, i, list) => !i || values.get(list[i - 1]) >= values.get(id)), 'tokens: order is not descending');
+      assert(JSON.stringify(rows()) !== JSON.stringify(ids), 'tokens: ordering did not change');
+      select('.sk-sort-slot', 'default', round === 1);
+      assert(JSON.stringify(rows()) === JSON.stringify(ids), 'default: original order not restored');
+    }
+    select('.sk-filter-slot', 'disabled');
+    search.value = 'no-synthetic-match';
+    search.dispatchEvent(new frame.contentWindow.Event('input', { bubbles: true }));
+    doc.querySelector('.sk-empty-actions button').click();
+    assert(rows().length === ids.length && search.value === '', 'empty-state reset did not restore rows');
+    select('.sk-filter-slot', 'all');
+    select('.sk-sort-slot', 'default');
+    audit.textContent = 'filters PASS · pointer + keyboard · label/checked state · repeated default restore · filtered rows · sort order · empty reset';
+  } catch (error) {
+    audit.textContent = `filters FAIL · ${error.message}`;
+  }
+};
+
 const layoutAudit = document.createElement('output');
 layoutAudit.id = 'layout-audit';
 layoutAudit.style.cssText = 'display:block;text-align:center;font-size:11px';

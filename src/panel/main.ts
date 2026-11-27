@@ -430,6 +430,7 @@ const stateSelect = mountSelect(filterSlot, {
   options: stateFilterOptions(),
   onChange: (id) => {
     stateFilter = id === 'enabled' || id === 'disabled' || id === 'attention' ? id : 'all';
+    stateSelect.update({ value: stateFilter });
     renderList();
   },
 });
@@ -444,6 +445,7 @@ const sortSelect = mountSelect(sortSlot, {
   options: sortModeOptions(),
   onChange: (id) => {
     sortMode = id === 'tokens' ? 'tokens' : 'default';
+    sortSelect.update({ value: sortMode });
     renderList();
   },
 });

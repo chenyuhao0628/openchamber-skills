@@ -33,7 +33,15 @@ In OpenChamber, open **Settings → Extensions → Add extension** and paste:
 https://github.com/chenyuhao0628/openchamber-skills
 ```
 
-Version **0.5.0**, verified **2026-11-27**. Requires OpenChamber **2.7.0 or newer**, using SDK **^2.8.1** (locked to 2.8.1). The `model` capability is used only for the optional translation action; permissions have not expanded.
+Version **0.5.1**, verified **2026-11-27**. Requires OpenChamber **2.7.0 or newer**, using SDK **^2.8.1** (locked to 2.8.1). The `model` capability is used only for the optional translation action; permissions have not expanded.
+
+### 0.5.1 dropdown fix
+
+The state and sort dropdowns now write their selected value back to the controlled SDK select in each `onChange` handler. Labels and checked options stay in sync with the filtered/sorted list, and switching back to All or the default order no longer appears stuck.
+
+The synthetic preview's **测试筛选与排序** button exercises the real bundled SDK controls with pointer and keyboard input: repeated selection, label and checked-state updates, filtered rows, token ordering, restoration of the default order, and empty-state reset. The same browser regression failed before the fix and passed afterward in the source workspace; it does not read or modify real skills. Existing 0.5.0 screenshots below remain layout evidence, not new 0.5.1 captures.
+
+0.5.1 release-clone validation: `npm run typecheck`, `npm test` (rebuild plus **55/55 tests**), the SDK 2.8.1 `check-guest.ts` check, and `git diff --check` passed. Reloading the actual installed host extension remains separate manual acceptance.
 
 ### 0.5.0 reliability fixes and limits
 
@@ -56,7 +64,7 @@ Release-clone validation: `npm ci`, `npm run typecheck`, `npm test` (build plus 
 
 ## 简体中文
 
-当前版本 **0.5.0**，核对日期 **2026-11-27**。面板文案跟随宿主语言在简体中文和英文间切换。只管理 OpenCode 全局技能目录 `~/.config/opencode/skills`：按入口文档启停、状态筛选与估算 Token 排序、中文翻译与单技能重译、按可编辑的联动分组批量开关（支持成员步骤顺序微调），并检查入口冲突。不改写技能正文，不新增技能，不碰其他 agent 的技能目录。
+当前版本 **0.5.1**，核对日期 **2026-11-27**。面板文案跟随宿主语言在简体中文和英文间切换。只管理 OpenCode 全局技能目录 `~/.config/opencode/skills`：按入口文档启停、状态筛选与估算 Token 排序、中文翻译与单技能重译、按可编辑的联动分组批量开关（支持成员步骤顺序微调），并检查入口冲突。不改写技能正文，不新增技能，不碰其他 agent 的技能目录。
 
 ## 安装
 
@@ -65,6 +73,12 @@ Release-clone validation: `npm ci`, `npm run typecheck`, `npm test` (build plus 
 ```text
 https://github.com/chenyuhao0628/openchamber-skills
 ```
+
+0.5.1 修复状态与排序下拉框“选中不变、切回默认像卡住”的问题：在两个 `onChange` 中通过 `.update({ value })` 回写 SDK 受控选择器，保持显示标签、选中标记与实际筛选/排序同步。权限范围不变。
+
+合成预览新增“测试筛选与排序”按钮，使用真实打包的 SDK 控件验证鼠标与键盘选择、重复切换、标签/选中标记、筛选结果、Token 排序、恢复默认和空结果重置。同一浏览器回归在源码工作区修复前 FAIL、修复后 PASS，不读取或改写真实技能。下方保留的 0.5.0 截图仅作布局证据，并非 0.5.1 新截图。
+
+0.5.1 发布克隆验证：`npm run typecheck`、`npm test`（重新构建及 **55/55 项测试**）、SDK 2.8.1 `check-guest.ts` 检查和 `git diff --check` 均通过。实际已安装扩展的宿主重载仍需单独人工验收。
 
 0.5.0 将 `@openchamber/sdk` 升级至 `^2.8.1`（锁定 2.8.1），保留 `engines.openchamber >=2.7.0`。修复生成短超时、符号链接越界、嵌套漏扫、目标覆盖竞态、回滚错误被吞、迟到译文错配/多窗口覆盖、缺失分组成员被跳过及外部损坏被保存覆盖。权限范围不变。
 
