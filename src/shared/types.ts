@@ -61,6 +61,7 @@ export type BulkResponse = SkillsResponse & {
 };
 
 export type TranslationEntry = {
+  requestToken?: string;
   hash: string;
   nameZh: string;
   descriptionZh: string;
@@ -71,6 +72,7 @@ export type TranslationCache = {
   version: 1;
   locale: 'zh-CN';
   entries: Record<string, TranslationEntry>;
+  requests?: Record<string, { hash: string; token: string }>;
 };
 
 export type BatchResponse = SkillsResponse & {
@@ -85,4 +87,5 @@ export type ErrorResponse = {
   error: string;
   code?: string;
   conflicts?: ConflictView[];
+  recovery?: { from: string; to: string; sourceExists: boolean | null; targetExists: boolean | null; error?: string }[];
 };

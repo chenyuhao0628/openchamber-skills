@@ -7,6 +7,7 @@ export type SkillGroup = {
 export type GroupsFile = {
   version: 1;
   groups: SkillGroup[];
+  revision?: string;
 };
 
 export const GROUP_LIMIT = 50;

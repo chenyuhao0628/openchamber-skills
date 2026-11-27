@@ -101,6 +101,7 @@ test('skills service enforces auth and checks entry conflicts', async (t) => {
     assert.equal((await call('/health', 'GET', undefined, false)).status, 401);
     assert.equal((await call('/skills', 'GET', undefined, false)).status, 401);
     assert.equal((await call('/groups', 'GET', undefined, false)).status, 401);
+    assert.equal((await call('/translations/begin', 'POST', { items: [] }, false)).status, 401);
   });
 
   await t.test('lists only the OpenCode directory', async () => {
@@ -150,15 +151,27 @@ test('skills service enforces auth and checks entry conflicts', async (t) => {
     assert.equal(await exists(alpha), true);
   });
 
+  await t.test('missing group members reject the complete batch before writes', async () => {
+    const result = await call('/skills/batch', 'POST', { enable: [], disable: ['alpha', 'missing'] });
+    assert.equal(result.status, 404);
+    assert.equal(await exists(alpha), true);
+    assert.equal(await exists(`${alpha}.disabled`), false);
+  });
+
   await t.test('stores translation cache privately', async () => {
     const initial = await call('/translations');
     assert.equal(initial.status, 200);
     assert.deepEqual(initial.data.entries, {});
+    const skills = (await call('/skills')).data.skills as { id: string; contentHash: string }[];
+    const hash = skills.find((skill) => skill.id === 'alpha')!.contentHash;
+    const begun = await call('/translations/begin', 'POST', { items: [{ id: 'alpha', hash }] });
+    assert.equal(begun.status, 200);
+    const requestToken = (begun.data.requests as Record<string, { token: string }>).alpha.token;
     const saved = await call('/translations', 'POST', {
       version: 1,
       locale: 'zh-CN',
       entries: {
-        alpha: { hash: 'abc', nameZh: '阿尔法', descriptionZh: '中文说明', updatedAt: 1 },
+        alpha: { hash, requestToken, nameZh: '阿尔法', descriptionZh: '中文说明', updatedAt: 1 },
       },
     });
     assert.equal(saved.status, 200);
@@ -185,6 +198,9 @@ test('skills service enforces auth and checks entry conflicts', async (t) => {
     const groupsFile = path.join(fixture, '.config/openchamber/skills-manager/groups.json');
     assert.equal((await stat(groupsFile)).mode & 0o777, 0o600);
     assert.equal(((await call('/groups')).data.groups as unknown[]).length, 1);
+    const stale = await call('/groups', 'POST', { ...initial.data, groups: [] });
+    assert.equal(stale.status, 409);
+    assert.equal(((await call('/groups')).data.groups as unknown[]).length, 1);
   });
 
   await t.test('rejects invalid groups and keeps a corrupt file untouched', async () => {
@@ -202,6 +218,8 @@ test('skills service enforces auth and checks entry conflicts', async (t) => {
     const corrupt = await call('/groups');
     assert.equal(corrupt.status, 500);
     assert.equal(corrupt.data.code, 'invalid-groups');
+    const overwrite = await call('/groups', 'POST', { version: 1, groups: [], revision: 'missing' });
+    assert.equal(overwrite.status, 500);
     assert.equal(await readFile(groupsFile, 'utf8'), '{broken');
   });
 

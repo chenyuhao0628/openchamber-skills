@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import fs, { mkdtemp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { GroupError, readGroups, writeGroups } from '../src/core/groups.ts';
@@ -80,4 +80,30 @@ test('invalid write payloads are rejected before the file changes', async (t) =>
     (error: unknown) => error instanceof GroupError && error.status === 400,
   );
   assert.equal(await readFile(file, 'utf8'), before);
+});
+
+test('group revisions reject stale windows and externally damaged files', async (t) => {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'skills-groups-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const first = await writeGroups(home, { version: 1, groups: [] });
+  const next = await writeGroups(home, { ...first, groups: [{ id: 'new-group', name: '新分组', skillIds: [] }] });
+  assert.notEqual(next.revision, first.revision);
+  await assert.rejects(writeGroups(home, first), { code: 'conflict', status: 409 });
+  assert.equal((await readGroups(home)).groups[0].id, 'new-group');
+  await writeFile(groupsPath(home), '{damaged');
+  await assert.rejects(writeGroups(home, next), { code: 'invalid-groups' });
+  assert.equal(await readFile(groupsPath(home), 'utf8'), '{damaged');
+});
+
+test('group save rechecks external changes after preparing the temporary file', async (t) => {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'skills-groups-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const first = await writeGroups(home, { version: 1, groups: [] });
+  const write = fs.writeFile;
+  t.mock.method(fs, 'writeFile', async (file, ...args) => {
+    await write(file, ...args);
+    if (String(file).endsWith('.tmp')) await write(groupsPath(home), '{external damage');
+  });
+  await assert.rejects(writeGroups(home, first), { code: 'conflict' });
+  assert.equal(await readFile(groupsPath(home), 'utf8'), '{external damage');
 });

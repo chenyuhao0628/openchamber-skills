@@ -628,7 +628,7 @@
   margin: 0 0 6px;
 }
 .sk-search-slot {
-  flex: 1 1 180px;
+  flex: 0 0 auto;
   min-width: 0;
 }
 .sk-toolbar-selects {

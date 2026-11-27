@@ -1,6 +1,5 @@
-import fs from 'node:fs/promises';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { readSnapshot, replaceSnapshot, revisionOf, StoreConflict } from './store.ts';
 import {
   GroupFileError,
   normalizeGroupsFile,
@@ -22,20 +21,21 @@ export class GroupError extends Error {
   }
 }
 
-const defaults = (): GroupsFile => ({ version: 1, groups: [] });
+const defaults = (): GroupsFile => ({ version: 1, groups: [], revision: 'missing' });
 
 const groupsFile = (home: string): string => path.join(home, ...DATA_DIR, GROUPS_FILE);
 
 export const readGroups = async (home: string): Promise<GroupsFile> => {
-  let raw: string;
+  let raw: string | null;
   try {
-    raw = await fs.readFile(groupsFile(home), 'utf8');
+    raw = await readSnapshot(groupsFile(home));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return defaults();
     throw new GroupError('read-error', 500, '无法读取分组配置，请检查文件权限。');
   }
+  if (raw === null) return defaults();
   try {
-    return normalizeGroupsFile(JSON.parse(raw));
+    return { ...normalizeGroupsFile(JSON.parse(raw)), revision: revisionOf(raw) };
   } catch {
     throw new GroupError('invalid-groups', 500, '分组配置文件损坏；原文件未修改（~/.config/openchamber/skills-manager/groups.json）。');
   }
@@ -52,22 +52,18 @@ export const writeGroups = async (home: string, value: unknown): Promise<GroupsF
     throw new GroupError('invalid-groups', 400, '分组配置格式不正确。');
   }
 
-  const dir = path.join(home, ...DATA_DIR);
   const file = groupsFile(home);
-  const temporary = `${file}.${randomUUID()}.tmp`;
   try {
-    await fs.mkdir(dir, { recursive: true, mode: 0o700 });
-    await fs.writeFile(temporary, `${JSON.stringify(normalized, null, 2)}\n`, {
-      encoding: 'utf8',
-      mode: 0o600,
-    });
-    await fs.rename(temporary, file);
+    const before = await readSnapshot(file);
+    const current = await readGroups(home);
+    const expected = (value as GroupsFile).revision ?? 'missing';
+    if (expected !== current.revision || revisionOf(before) !== current.revision) {
+      throw new StoreConflict('分组配置已变化，请重新读取；原文件未覆盖。');
+    }
+    await replaceSnapshot(file, before, normalized);
     return await readGroups(home);
   } catch (error) {
-    try {
-      await fs.unlink(temporary);
-    } catch {
-    }
+    if (error instanceof StoreConflict) throw new GroupError('conflict', 409, error.message);
     if (error instanceof GroupError) throw error;
     throw new GroupError('write-error', 500, '保存分组配置失败，请检查目录权限。');
   }

@@ -1,5 +1,5 @@
 import fs from 'node:fs/promises';
-import type { Dirent } from 'node:fs';
+import { constants, type Dirent } from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import type {
@@ -13,6 +13,7 @@ import type {
   SkillView,
   SkillsResponse,
   Summary,
+  ErrorResponse,
 } from '../shared/types.ts';
 
 const ROOT_DIR = ['.config', 'opencode', 'skills'] as const;
@@ -55,6 +56,7 @@ export class SkillsError extends Error {
   readonly code: string;
   readonly status: number;
   readonly conflicts?: ConflictView[];
+  recovery?: ErrorResponse['recovery'];
 
   constructor(code: string, status: number, message: string, conflicts?: ConflictView[]) {
     super(message);
@@ -197,7 +199,11 @@ export const parseFrontmatter = (text: string, id: string): Frontmatter => {
 const rootView = async (home: string): Promise<RootView> => {
   const root = path.join(home, ...ROOT_DIR);
   try {
-    const info = await fs.stat(root);
+    const info = await fs.lstat(root);
+    const expected = path.join(await fs.realpath(home), ...ROOT_DIR);
+    if (info.isSymbolicLink() || await fs.realpath(root) !== expected) {
+      return { path: root, exists: false, error: '技能根目录或其配置父目录为符号链接，拒绝扫描和写入。' };
+    }
     return { path: root, exists: info.isDirectory(), error: info.isDirectory() ? null : '不是目录' };
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
@@ -205,19 +211,51 @@ const rootView = async (home: string): Promise<RootView> => {
   }
 };
 
-const classify = async (directory: string, entry: Dirent): Promise<EntryKind> => {
+const classify = (entry: Dirent): EntryKind => {
   if (entry.isFile()) return 'file';
   if (entry.isDirectory()) return 'dir';
-  if (!entry.isSymbolicLink()) return 'other';
+  return 'other';
+};
+
+const assertSafePath = async (root: string, file: string, missing = false): Promise<void> => {
+  const relative = path.relative(root, file);
+  if (relative.startsWith('..') || path.isAbsolute(relative)) throw new SkillsError('unsafe-path', 409, '入口超出技能目录。');
+  const canonicalRoot = await fs.realpath(root);
+  const home = path.resolve(root, '../../..');
+  if (canonicalRoot !== path.join(await fs.realpath(home), ...ROOT_DIR)) throw new SkillsError('unsafe-path', 409, '技能根目录已变化。');
+  let cursor = root;
+  for (const part of relative.split(path.sep).filter(Boolean)) {
+    cursor = path.join(cursor, part);
+    let info;
+    try {
+      info = await fs.lstat(cursor);
+    } catch (error) {
+      if (missing && cursor === file && (error as NodeJS.ErrnoException).code === 'ENOENT') return;
+      throw error;
+    }
+    if (info.isSymbolicLink()) throw new SkillsError('unsafe-path', 409, `不操作符号链接：${cursor}`);
+    const real = await fs.realpath(cursor);
+    if (real !== path.join(canonicalRoot, path.relative(root, cursor))) throw new SkillsError('unsafe-path', 409, '入口目录已变化。');
+  }
+};
+
+const readEntry = async (root: string, file: string): Promise<string> => {
+  await assertSafePath(root, file);
+  const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
-    const info = await fs.stat(path.join(directory, entry.name));
-    return info.isFile() ? 'file' : info.isDirectory() ? 'dir' : 'other';
-  } catch {
-    return 'other';
+    const info = await handle.stat();
+    if (!info.isFile() || info.size > MAX_SKILL_BYTES) throw new Error('入口不是普通文件或超过 2 MB');
+    await assertSafePath(root, file);
+    const current = await fs.lstat(file);
+    if (current.dev !== info.dev || current.ino !== info.ino) throw new SkillsError('conflict', 409, '读取期间入口已变化。');
+    return await handle.readFile('utf8');
+  } finally {
+    await handle.close();
   }
 };
 
 const readFrontmatterFor = async (
+  root: string,
   id: string,
   activePath: string | null,
   disabledPath: string | null,
@@ -225,23 +263,15 @@ const readFrontmatterFor = async (
   let activeError: string | null = null;
   if (activePath) {
     try {
-      const info = await fs.stat(activePath);
-      if (info.size > MAX_SKILL_BYTES) activeError = '入口文件超过 2 MB';
-      else {
-        const text = await fs.readFile(activePath, 'utf8');
-        return { frontmatter: parseFrontmatter(text, id), error: null, hash: createHash('sha256').update(text).digest('hex') };
-      }
+      const text = await readEntry(root, activePath);
+      return { frontmatter: parseFrontmatter(text, id), error: null, hash: createHash('sha256').update(text).digest('hex') };
     } catch (error) {
       activeError = describeFs(error);
     }
   }
   if (disabledPath) {
     try {
-      const info = await fs.stat(disabledPath);
-      if (info.size > MAX_SKILL_BYTES) {
-        return { frontmatter: fallbackFrontmatter(id), error: activeError ?? '停用入口超过 2 MB', hash: '' };
-      }
-      const text = await fs.readFile(disabledPath, 'utf8');
+      const text = await readEntry(root, disabledPath);
       return { frontmatter: parseFrontmatter(text, id), error: activeError, hash: createHash('sha256').update(text).digest('hex') };
     } catch (error) {
       return { frontmatter: fallbackFrontmatter(id), error: activeError ?? describeFs(error), hash: '' };
@@ -259,6 +289,7 @@ const scanDirectory = async (
 ): Promise<void> => {
   let dirents: Dirent[];
   try {
+    await assertSafePath(root.path, directory);
     dirents = await fs.readdir(directory, { withFileTypes: true });
   } catch (error) {
     if (!root.error) root.error = `无法读取 ${directory}：${describeFs(error)}`;
@@ -266,7 +297,8 @@ const scanDirectory = async (
   }
 
   const visible = dirents.filter((entry) => !entry.name.startsWith('.') && !IGNORED_DIRS.has(entry.name));
-  const classified = await Promise.all(visible.map(async (entry) => ({ entry, kind: await classify(directory, entry) })));
+  if (visible.some((entry) => entry.isSymbolicLink())) root.error ??= '发现符号链接，已跳过；移除链接后才能执行写操作。';
+  const classified = visible.map((entry) => ({ entry, kind: classify(entry) }));
   const active = classified.find((item) => item.kind === 'file' && item.entry.name === 'SKILL.md');
   const disabled = classified.find((item) => item.kind === 'file' && item.entry.name === 'SKILL.md.disabled');
 
@@ -274,15 +306,15 @@ const scanDirectory = async (
     const id = path.basename(directory);
     const activePath = active ? path.join(directory, 'SKILL.md') : null;
     const disabledPath = disabled ? path.join(directory, 'SKILL.md.disabled') : null;
-    const { frontmatter, error, hash } = await readFrontmatterFor(id, activePath, disabledPath);
+    const { frontmatter, error, hash } = await readFrontmatterFor(root.path, id, activePath, disabledPath);
     entries.push({ id, activePath, disabledPath, frontmatter, error, hash });
-    if (active) return;
   }
 
   if (depth === 0) {
     const flat = classified.filter(
       (item) =>
         item.kind === 'file' &&
+        item.entry.name !== 'SKILL.md' &&
         item.entry.name !== 'SKILL.md.disabled' &&
         (item.entry.name.endsWith('.md') || item.entry.name.endsWith('.md.disabled')),
     );
@@ -298,19 +330,25 @@ const scanDirectory = async (
       const activePath = activeItem ? path.join(directory, activeItem.entry.name) : null;
       const disabledPath = disabledItem ? path.join(directory, disabledItem.entry.name) : null;
       if (!activePath && !disabledPath) continue;
-      const { frontmatter, error, hash } = await readFrontmatterFor(id, activePath, disabledPath);
+      const { frontmatter, error, hash } = await readFrontmatterFor(root.path, id, activePath, disabledPath);
       entries.push({ id, activePath, disabledPath, frontmatter, error, hash });
     }
   }
 
-  if (depth >= MAX_DEPTH) return;
+  if (depth >= MAX_DEPTH) {
+    if (classified.some((item) => item.kind === 'dir')) root.error ??= '技能目录超过扫描深度限制，无法确认全部入口；写操作已阻止。';
+    return;
+  }
   for (const item of classified) {
     if (item.kind !== 'dir') continue;
     const child = path.join(directory, item.entry.name);
-    let real = child;
+    let real: string;
     try {
+      await assertSafePath(root.path, child);
       real = await fs.realpath(child);
-    } catch {
+    } catch (error) {
+      root.error ??= describeFs(error);
+      continue;
     }
     if (visited.has(real)) continue;
     visited.add(real);
@@ -329,6 +367,10 @@ const estimateTokens = (name: string, id: string, description: string): number =
   Math.max(1, Math.ceil((name.length + id.length + description.length) / 4) + 8);
 
 const buildResponse = (root: RootView, entries: Entry[]): SkillsResponse => {
+  const shadowed = (entry: Entry): boolean => Boolean(entry.activePath && entries.some((parent) =>
+    parent !== entry && parent.activePath && path.basename(parent.activePath) === 'SKILL.md' &&
+    entry.activePath!.startsWith(`${path.dirname(parent.activePath)}${path.sep}`) &&
+    path.dirname(parent.activePath) !== path.dirname(entry.activePath!)));
   const groups = new Map<string, Entry[]>();
   for (const entry of entries) {
     const group = groups.get(entry.id);
@@ -341,7 +383,7 @@ const buildResponse = (root: RootView, entries: Entry[]): SkillsResponse => {
     group.sort((left, right) => (left.activePath ?? left.disabledPath ?? '').localeCompare(right.activePath ?? right.disabledPath ?? ''));
     const active = group.filter((entry) => entry.activePath);
     const disabled = group.filter((entry) => entry.disabledPath);
-    const loadable = active.filter((entry) => !entry.error && entry.frontmatter.valid && !entry.frontmatter.empty);
+    const loadable = active.filter((entry) => !shadowed(entry) && !entry.error && entry.frontmatter.valid && !entry.frontmatter.empty);
     const winner = loadable.at(-1) ?? active.at(-1) ?? group[0] ?? null;
     const both = group.some((entry) => entry.activePath && entry.disabledPath);
     const state: SkillState = both
@@ -433,6 +475,7 @@ const buildResponse = (root: RootView, entries: Entry[]): SkillsResponse => {
     const advertised = Boolean(
       winner &&
         winner.activePath &&
+        !shadowed(winner) &&
         !winner.error &&
         winner.frontmatter.valid &&
         !winner.frontmatter.empty &&
@@ -500,16 +543,25 @@ const exists = async (file: string): Promise<boolean> => {
   }
 };
 
-const applyMoves = async (moves: Move[]): Promise<void> => {
+const applyMoves = async (root: string, moves: Move[]): Promise<void> => {
   if (moves.length === 0) return;
+  const identities = new Map<string, { dev: number; ino: number }>();
+  const sameFile = async (file: string, identity: { dev: number; ino: number }): Promise<boolean> => {
+    const info = await fs.lstat(file);
+    return info.isFile() && info.dev === identity.dev && info.ino === identity.ino;
+  };
   try {
+    const freed = new Set<string>();
     for (const move of moves) {
-      if (await exists(move.to)) {
+      await assertSafePath(root, move.from);
+      await assertSafePath(root, move.to, true);
+      if (await exists(move.to) && !freed.has(move.to)) {
         throw new SkillsError('conflict', 409, `目标入口已存在：${move.to}`);
       }
-      if (!(await exists(move.from))) {
-        throw new SkillsError('conflict', 409, `入口已变化，请重新扫描：${move.from}`);
-      }
+      const info = await fs.lstat(move.from);
+      if (!info.isFile()) throw new SkillsError('unsafe-path', 409, '入口不是普通文件。');
+      identities.set(move.from, info);
+      freed.add(move.from);
     }
   } catch (error) {
     if (error instanceof SkillsError) throw error;
@@ -519,24 +571,44 @@ const applyMoves = async (moves: Move[]): Promise<void> => {
   const done: Move[] = [];
   try {
     for (const move of moves) {
-      if (await exists(move.to)) {
-        throw new SkillsError('conflict', 409, `目标入口已存在：${move.to}`);
-      }
-      await fs.rename(move.from, move.to);
+      await assertSafePath(root, move.from);
+      await assertSafePath(root, move.to, true);
+      const identity = identities.get(move.from)!;
+      if (!await sameFile(move.from, identity)) throw new SkillsError('conflict', 409, '入口已变化，请重新扫描。');
+      await fs.link(move.from, move.to);
       done.push(move);
+      await assertSafePath(root, move.from);
+      await assertSafePath(root, move.to);
+      if (!await sameFile(move.from, identity) || !await sameFile(move.to, identity)) throw new SkillsError('conflict', 409, '入口在改名期间变化。');
+      await fs.unlink(move.from);
       if ((await exists(move.from)) || !(await exists(move.to))) {
         throw new SkillsError('io', 500, `改名后校验失败：${move.to}`);
       }
     }
   } catch (error) {
-    for (const move of done.reverse()) {
+    const recovery: NonNullable<ErrorResponse['recovery']> = [];
+    for (const move of [...done].reverse()) {
+      let rollbackError: string | undefined;
       try {
-        if ((await exists(move.to)) && !(await exists(move.from))) await fs.rename(move.to, move.from);
-      } catch {
+        await assertSafePath(root, move.from, true);
+        await assertSafePath(root, move.to);
+        const identity = identities.get(move.from)!;
+        if (!await sameFile(move.to, identity)) throw new Error('目标已在外部修改，保留现场');
+        if (!await exists(move.from)) await fs.link(move.to, move.from);
+        if (!await sameFile(move.from, identity)) throw new Error('原路径被占用，保留目标副本');
+        await assertSafePath(root, move.to);
+        if (!await sameFile(move.to, identity)) throw new Error('目标已在外部修改，保留现场');
+        await fs.unlink(move.to);
+      } catch (rollback) {
+        rollbackError = describeFs(rollback);
       }
+      recovery.push({ from: move.from, to: move.to, sourceExists: await exists(move.from).catch(() => null), targetExists: await exists(move.to).catch(() => null), ...(rollbackError ? { error: rollbackError } : {}) });
     }
-    if (error instanceof SkillsError) throw error;
-    throw new SkillsError('io', 500, `改名失败：${describeFs(error)}`);
+    const incomplete = recovery.some((item) => item.error || item.sourceExists !== true || item.targetExists !== false);
+    const failure = new SkillsError(incomplete ? 'rollback-incomplete' : 'move-failed', incomplete ? 500 : 409,
+      `改名失败：${describeFs(error)}；${incomplete ? '回滚不完整，保留残留文件，请重新扫描并检查恢复路径' : '已回滚已执行步骤'}。${incomplete ? recovery.filter((item) => item.error).map((item) => `${item.from} ← ${item.to}：${item.error}`).join('；') : ''}`);
+    failure.recovery = recovery;
+    throw failure;
   }
 };
 
@@ -568,8 +640,10 @@ export const setSkillEnabled = async (home: string, id: string, enabled: boolean
       moves.push({ id, from: disabledPath, to: disabledPath.slice(0, -'.disabled'.length) });
     }
   }
-  if (moves.length > 0) await applyMoves(moves);
-  return scanSkills(home);
+  if (moves.length > 0) await applyMoves(before.root.path, moves);
+  const after = await scanSkills(home);
+  assertPostcondition(after, enabled ? [id] : [], enabled ? [] : [id]);
+  return after;
 };
 
 export const batchSetEnabled = async (
@@ -611,8 +685,9 @@ export const batchSetEnabled = async (
       moves.push({ id, from: activePath, to: `${activePath}.disabled` });
     }
   }
-  if (moves.length > 0) await applyMoves(moves);
+  if (moves.length > 0) await applyMoves(before.root.path, moves);
   const after = await scanSkills(home);
+  assertPostcondition(after, enableIds, disableIds);
   return { ...after, changed: Array.from(new Set(moves.map((move) => move.id))) };
 };
 
@@ -637,8 +712,10 @@ export const bulkSetEnabled = async (home: string, enabled: boolean): Promise<Bu
       }
     }
   }
-  if (moves.length > 0) await applyMoves(moves);
+  if (moves.length > 0) await applyMoves(before.root.path, moves);
   const after = await scanSkills(home);
+  const ids = Array.from(new Set([...before.skills, ...after.skills].map((skill) => skill.id)));
+  assertPostcondition(after, enabled ? ids : [], enabled ? [] : ids);
   return { ...after, changed: Array.from(new Set(moves.map((move) => move.id))) };
 };
 
@@ -672,20 +749,22 @@ export const resolveBoth = async (
   }
 
   const backupPath = `${disabledPath}.conflict-${Date.now()}-${randomUUID().slice(0, 8)}`;
-  if (keep === 'enabled') {
-    await applyMoves([{ id: skill.id, from: disabledPath, to: backupPath }]);
-  } else {
-    await applyMoves([{ id: skill.id, from: disabledPath, to: backupPath }]);
-    try {
-      await applyMoves([{ id: skill.id, from: activePath, to: disabledPath }]);
-    } catch (error) {
-      try {
-        await applyMoves([{ id: skill.id, from: backupPath, to: disabledPath }]);
-      } catch {
-      }
-      throw error;
-    }
-  }
+  await applyMoves(before.root.path, [
+    { id: skill.id, from: disabledPath, to: backupPath },
+    ...(keep === 'disabled' ? [{ id: skill.id, from: activePath, to: disabledPath }] : []),
+  ]);
   const after = await scanSkills(home);
+  assertRootReadable(after);
+  if (!await exists(backupPath) || await exists(keep === 'enabled' ? disabledPath : activePath) ||
+    !await exists(keep === 'enabled' ? activePath : disabledPath)) {
+    throw new SkillsError('postcondition', 409, `写入后状态不符合预期，可能存在外部修改；请重新扫描：${skill.id}`);
+  }
   return { ...after, backupPath };
+};
+
+const assertPostcondition = (scan: SkillsResponse, enable: string[], disable: string[]): void => {
+  assertRootReadable(scan);
+  const wrong = [...enable.filter((id) => scan.skills.find((skill) => skill.id === id)?.state !== 'enabled'),
+    ...disable.filter((id) => scan.skills.find((skill) => skill.id === id)?.state !== 'disabled')];
+  if (wrong.length) throw new SkillsError('postcondition', 409, `写入后状态不符合预期，可能存在外部修改；请重新扫描：${wrong.join(', ')}`);
 };

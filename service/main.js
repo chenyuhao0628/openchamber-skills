@@ -4,6 +4,7 @@ import os from "node:os";
 
 // src/core/skills.ts
 import fs from "node:fs/promises";
+import { constants } from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 var ROOT_DIR = [".config", "opencode", "skills"];
@@ -23,6 +24,7 @@ var SkillsError = class extends Error {
   code;
   status;
   conflicts;
+  recovery;
   constructor(code, status, message, conflicts) {
     super(message);
     this.name = "SkillsError";
@@ -149,45 +151,70 @@ var parseFrontmatter = (text, id) => {
 var rootView = async (home) => {
   const root = path.join(home, ...ROOT_DIR);
   try {
-    const info = await fs.stat(root);
+    const info = await fs.lstat(root);
+    const expected = path.join(await fs.realpath(home), ...ROOT_DIR);
+    if (info.isSymbolicLink() || await fs.realpath(root) !== expected) {
+      return { path: root, exists: false, error: "\u6280\u80FD\u6839\u76EE\u5F55\u6216\u5176\u914D\u7F6E\u7236\u76EE\u5F55\u4E3A\u7B26\u53F7\u94FE\u63A5\uFF0C\u62D2\u7EDD\u626B\u63CF\u548C\u5199\u5165\u3002" };
+    }
     return { path: root, exists: info.isDirectory(), error: info.isDirectory() ? null : "\u4E0D\u662F\u76EE\u5F55" };
   } catch (error) {
     const code = error.code;
     return { path: root, exists: false, error: code === "ENOENT" ? null : describeFs(error) };
   }
 };
-var classify = async (directory, entry) => {
+var classify = (entry) => {
   if (entry.isFile()) return "file";
   if (entry.isDirectory()) return "dir";
-  if (!entry.isSymbolicLink()) return "other";
-  try {
-    const info = await fs.stat(path.join(directory, entry.name));
-    return info.isFile() ? "file" : info.isDirectory() ? "dir" : "other";
-  } catch {
-    return "other";
+  return "other";
+};
+var assertSafePath = async (root, file, missing = false) => {
+  const relative = path.relative(root, file);
+  if (relative.startsWith("..") || path.isAbsolute(relative)) throw new SkillsError("unsafe-path", 409, "\u5165\u53E3\u8D85\u51FA\u6280\u80FD\u76EE\u5F55\u3002");
+  const canonicalRoot = await fs.realpath(root);
+  const home = path.resolve(root, "../../..");
+  if (canonicalRoot !== path.join(await fs.realpath(home), ...ROOT_DIR)) throw new SkillsError("unsafe-path", 409, "\u6280\u80FD\u6839\u76EE\u5F55\u5DF2\u53D8\u5316\u3002");
+  let cursor = root;
+  for (const part of relative.split(path.sep).filter(Boolean)) {
+    cursor = path.join(cursor, part);
+    let info;
+    try {
+      info = await fs.lstat(cursor);
+    } catch (error) {
+      if (missing && cursor === file && error.code === "ENOENT") return;
+      throw error;
+    }
+    if (info.isSymbolicLink()) throw new SkillsError("unsafe-path", 409, `\u4E0D\u64CD\u4F5C\u7B26\u53F7\u94FE\u63A5\uFF1A${cursor}`);
+    const real = await fs.realpath(cursor);
+    if (real !== path.join(canonicalRoot, path.relative(root, cursor))) throw new SkillsError("unsafe-path", 409, "\u5165\u53E3\u76EE\u5F55\u5DF2\u53D8\u5316\u3002");
   }
 };
-var readFrontmatterFor = async (id, activePath, disabledPath) => {
+var readEntry = async (root, file) => {
+  await assertSafePath(root, file);
+  const handle2 = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const info = await handle2.stat();
+    if (!info.isFile() || info.size > MAX_SKILL_BYTES) throw new Error("\u5165\u53E3\u4E0D\u662F\u666E\u901A\u6587\u4EF6\u6216\u8D85\u8FC7 2 MB");
+    await assertSafePath(root, file);
+    const current = await fs.lstat(file);
+    if (current.dev !== info.dev || current.ino !== info.ino) throw new SkillsError("conflict", 409, "\u8BFB\u53D6\u671F\u95F4\u5165\u53E3\u5DF2\u53D8\u5316\u3002");
+    return await handle2.readFile("utf8");
+  } finally {
+    await handle2.close();
+  }
+};
+var readFrontmatterFor = async (root, id, activePath, disabledPath) => {
   let activeError = null;
   if (activePath) {
     try {
-      const info = await fs.stat(activePath);
-      if (info.size > MAX_SKILL_BYTES) activeError = "\u5165\u53E3\u6587\u4EF6\u8D85\u8FC7 2 MB";
-      else {
-        const text = await fs.readFile(activePath, "utf8");
-        return { frontmatter: parseFrontmatter(text, id), error: null, hash: createHash("sha256").update(text).digest("hex") };
-      }
+      const text = await readEntry(root, activePath);
+      return { frontmatter: parseFrontmatter(text, id), error: null, hash: createHash("sha256").update(text).digest("hex") };
     } catch (error) {
       activeError = describeFs(error);
     }
   }
   if (disabledPath) {
     try {
-      const info = await fs.stat(disabledPath);
-      if (info.size > MAX_SKILL_BYTES) {
-        return { frontmatter: fallbackFrontmatter(id), error: activeError ?? "\u505C\u7528\u5165\u53E3\u8D85\u8FC7 2 MB", hash: "" };
-      }
-      const text = await fs.readFile(disabledPath, "utf8");
+      const text = await readEntry(root, disabledPath);
       return { frontmatter: parseFrontmatter(text, id), error: activeError, hash: createHash("sha256").update(text).digest("hex") };
     } catch (error) {
       return { frontmatter: fallbackFrontmatter(id), error: activeError ?? describeFs(error), hash: "" };
@@ -198,26 +225,27 @@ var readFrontmatterFor = async (id, activePath, disabledPath) => {
 var scanDirectory = async (root, directory, depth, entries, visited) => {
   let dirents;
   try {
+    await assertSafePath(root.path, directory);
     dirents = await fs.readdir(directory, { withFileTypes: true });
   } catch (error) {
     if (!root.error) root.error = `\u65E0\u6CD5\u8BFB\u53D6 ${directory}\uFF1A${describeFs(error)}`;
     return;
   }
   const visible = dirents.filter((entry) => !entry.name.startsWith(".") && !IGNORED_DIRS.has(entry.name));
-  const classified = await Promise.all(visible.map(async (entry) => ({ entry, kind: await classify(directory, entry) })));
+  if (visible.some((entry) => entry.isSymbolicLink())) root.error ??= "\u53D1\u73B0\u7B26\u53F7\u94FE\u63A5\uFF0C\u5DF2\u8DF3\u8FC7\uFF1B\u79FB\u9664\u94FE\u63A5\u540E\u624D\u80FD\u6267\u884C\u5199\u64CD\u4F5C\u3002";
+  const classified = visible.map((entry) => ({ entry, kind: classify(entry) }));
   const active = classified.find((item) => item.kind === "file" && item.entry.name === "SKILL.md");
   const disabled = classified.find((item) => item.kind === "file" && item.entry.name === "SKILL.md.disabled");
   if (active || disabled) {
     const id = path.basename(directory);
     const activePath = active ? path.join(directory, "SKILL.md") : null;
     const disabledPath = disabled ? path.join(directory, "SKILL.md.disabled") : null;
-    const { frontmatter, error, hash } = await readFrontmatterFor(id, activePath, disabledPath);
+    const { frontmatter, error, hash } = await readFrontmatterFor(root.path, id, activePath, disabledPath);
     entries.push({ id, activePath, disabledPath, frontmatter, error, hash });
-    if (active) return;
   }
   if (depth === 0) {
     const flat = classified.filter(
-      (item) => item.kind === "file" && item.entry.name !== "SKILL.md.disabled" && (item.entry.name.endsWith(".md") || item.entry.name.endsWith(".md.disabled"))
+      (item) => item.kind === "file" && item.entry.name !== "SKILL.md" && item.entry.name !== "SKILL.md.disabled" && (item.entry.name.endsWith(".md") || item.entry.name.endsWith(".md.disabled"))
     );
     const ids = /* @__PURE__ */ new Set();
     for (const item of flat) {
@@ -229,18 +257,24 @@ var scanDirectory = async (root, directory, depth, entries, visited) => {
       const activePath = activeItem ? path.join(directory, activeItem.entry.name) : null;
       const disabledPath = disabledItem ? path.join(directory, disabledItem.entry.name) : null;
       if (!activePath && !disabledPath) continue;
-      const { frontmatter, error, hash } = await readFrontmatterFor(id, activePath, disabledPath);
+      const { frontmatter, error, hash } = await readFrontmatterFor(root.path, id, activePath, disabledPath);
       entries.push({ id, activePath, disabledPath, frontmatter, error, hash });
     }
   }
-  if (depth >= MAX_DEPTH) return;
+  if (depth >= MAX_DEPTH) {
+    if (classified.some((item) => item.kind === "dir")) root.error ??= "\u6280\u80FD\u76EE\u5F55\u8D85\u8FC7\u626B\u63CF\u6DF1\u5EA6\u9650\u5236\uFF0C\u65E0\u6CD5\u786E\u8BA4\u5168\u90E8\u5165\u53E3\uFF1B\u5199\u64CD\u4F5C\u5DF2\u963B\u6B62\u3002";
+    return;
+  }
   for (const item of classified) {
     if (item.kind !== "dir") continue;
     const child = path.join(directory, item.entry.name);
-    let real = child;
+    let real;
     try {
+      await assertSafePath(root.path, child);
       real = await fs.realpath(child);
-    } catch {
+    } catch (error) {
+      root.error ??= describeFs(error);
+      continue;
     }
     if (visited.has(real)) continue;
     visited.add(real);
@@ -255,6 +289,7 @@ var addConflict = (conflicts, seen, conflict) => {
 };
 var estimateTokens = (name, id, description) => Math.max(1, Math.ceil((name.length + id.length + description.length) / 4) + 8);
 var buildResponse = (root, entries) => {
+  const shadowed = (entry) => Boolean(entry.activePath && entries.some((parent) => parent !== entry && parent.activePath && path.basename(parent.activePath) === "SKILL.md" && entry.activePath.startsWith(`${path.dirname(parent.activePath)}${path.sep}`) && path.dirname(parent.activePath) !== path.dirname(entry.activePath)));
   const groups = /* @__PURE__ */ new Map();
   for (const entry of entries) {
     const group = groups.get(entry.id);
@@ -266,7 +301,7 @@ var buildResponse = (root, entries) => {
     group.sort((left, right) => (left.activePath ?? left.disabledPath ?? "").localeCompare(right.activePath ?? right.disabledPath ?? ""));
     const active = group.filter((entry) => entry.activePath);
     const disabled = group.filter((entry) => entry.disabledPath);
-    const loadable = active.filter((entry) => !entry.error && entry.frontmatter.valid && !entry.frontmatter.empty);
+    const loadable = active.filter((entry) => !shadowed(entry) && !entry.error && entry.frontmatter.valid && !entry.frontmatter.empty);
     const winner = loadable.at(-1) ?? active.at(-1) ?? group[0] ?? null;
     const both = group.some((entry) => entry.activePath && entry.disabledPath);
     const state = both ? "conflict" : active.length > 0 && disabled.length > 0 ? "mixed" : active.length > 0 ? "enabled" : "disabled";
@@ -346,7 +381,7 @@ var buildResponse = (root, entries) => {
       });
     }
     const advertised = Boolean(
-      winner && winner.activePath && !winner.error && winner.frontmatter.valid && !winner.frontmatter.empty && winner.frontmatter.description.trim().length > 0 && !winner.frontmatter.autoInvokeOff
+      winner && winner.activePath && !shadowed(winner) && !winner.error && winner.frontmatter.valid && !winner.frontmatter.empty && winner.frontmatter.description.trim().length > 0 && !winner.frontmatter.autoInvokeOff
     );
     const name = winner?.frontmatter.name || id;
     const description = winner?.frontmatter.description ?? "";
@@ -405,16 +440,25 @@ var exists = async (file) => {
     throw error;
   }
 };
-var applyMoves = async (moves) => {
+var applyMoves = async (root, moves) => {
   if (moves.length === 0) return;
+  const identities = /* @__PURE__ */ new Map();
+  const sameFile = async (file, identity) => {
+    const info = await fs.lstat(file);
+    return info.isFile() && info.dev === identity.dev && info.ino === identity.ino;
+  };
   try {
+    const freed = /* @__PURE__ */ new Set();
     for (const move of moves) {
-      if (await exists(move.to)) {
+      await assertSafePath(root, move.from);
+      await assertSafePath(root, move.to, true);
+      if (await exists(move.to) && !freed.has(move.to)) {
         throw new SkillsError("conflict", 409, `\u76EE\u6807\u5165\u53E3\u5DF2\u5B58\u5728\uFF1A${move.to}`);
       }
-      if (!await exists(move.from)) {
-        throw new SkillsError("conflict", 409, `\u5165\u53E3\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u626B\u63CF\uFF1A${move.from}`);
-      }
+      const info = await fs.lstat(move.from);
+      if (!info.isFile()) throw new SkillsError("unsafe-path", 409, "\u5165\u53E3\u4E0D\u662F\u666E\u901A\u6587\u4EF6\u3002");
+      identities.set(move.from, info);
+      freed.add(move.from);
     }
   } catch (error) {
     if (error instanceof SkillsError) throw error;
@@ -423,24 +467,47 @@ var applyMoves = async (moves) => {
   const done = [];
   try {
     for (const move of moves) {
-      if (await exists(move.to)) {
-        throw new SkillsError("conflict", 409, `\u76EE\u6807\u5165\u53E3\u5DF2\u5B58\u5728\uFF1A${move.to}`);
-      }
-      await fs.rename(move.from, move.to);
+      await assertSafePath(root, move.from);
+      await assertSafePath(root, move.to, true);
+      const identity = identities.get(move.from);
+      if (!await sameFile(move.from, identity)) throw new SkillsError("conflict", 409, "\u5165\u53E3\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u626B\u63CF\u3002");
+      await fs.link(move.from, move.to);
       done.push(move);
+      await assertSafePath(root, move.from);
+      await assertSafePath(root, move.to);
+      if (!await sameFile(move.from, identity) || !await sameFile(move.to, identity)) throw new SkillsError("conflict", 409, "\u5165\u53E3\u5728\u6539\u540D\u671F\u95F4\u53D8\u5316\u3002");
+      await fs.unlink(move.from);
       if (await exists(move.from) || !await exists(move.to)) {
         throw new SkillsError("io", 500, `\u6539\u540D\u540E\u6821\u9A8C\u5931\u8D25\uFF1A${move.to}`);
       }
     }
   } catch (error) {
-    for (const move of done.reverse()) {
+    const recovery = [];
+    for (const move of [...done].reverse()) {
+      let rollbackError;
       try {
-        if (await exists(move.to) && !await exists(move.from)) await fs.rename(move.to, move.from);
-      } catch {
+        await assertSafePath(root, move.from, true);
+        await assertSafePath(root, move.to);
+        const identity = identities.get(move.from);
+        if (!await sameFile(move.to, identity)) throw new Error("\u76EE\u6807\u5DF2\u5728\u5916\u90E8\u4FEE\u6539\uFF0C\u4FDD\u7559\u73B0\u573A");
+        if (!await exists(move.from)) await fs.link(move.to, move.from);
+        if (!await sameFile(move.from, identity)) throw new Error("\u539F\u8DEF\u5F84\u88AB\u5360\u7528\uFF0C\u4FDD\u7559\u76EE\u6807\u526F\u672C");
+        await assertSafePath(root, move.to);
+        if (!await sameFile(move.to, identity)) throw new Error("\u76EE\u6807\u5DF2\u5728\u5916\u90E8\u4FEE\u6539\uFF0C\u4FDD\u7559\u73B0\u573A");
+        await fs.unlink(move.to);
+      } catch (rollback) {
+        rollbackError = describeFs(rollback);
       }
+      recovery.push({ from: move.from, to: move.to, sourceExists: await exists(move.from).catch(() => null), targetExists: await exists(move.to).catch(() => null), ...rollbackError ? { error: rollbackError } : {} });
     }
-    if (error instanceof SkillsError) throw error;
-    throw new SkillsError("io", 500, `\u6539\u540D\u5931\u8D25\uFF1A${describeFs(error)}`);
+    const incomplete = recovery.some((item) => item.error || item.sourceExists !== true || item.targetExists !== false);
+    const failure = new SkillsError(
+      incomplete ? "rollback-incomplete" : "move-failed",
+      incomplete ? 500 : 409,
+      `\u6539\u540D\u5931\u8D25\uFF1A${describeFs(error)}\uFF1B${incomplete ? "\u56DE\u6EDA\u4E0D\u5B8C\u6574\uFF0C\u4FDD\u7559\u6B8B\u7559\u6587\u4EF6\uFF0C\u8BF7\u91CD\u65B0\u626B\u63CF\u5E76\u68C0\u67E5\u6062\u590D\u8DEF\u5F84" : "\u5DF2\u56DE\u6EDA\u5DF2\u6267\u884C\u6B65\u9AA4"}\u3002${incomplete ? recovery.filter((item) => item.error).map((item) => `${item.from} \u2190 ${item.to}\uFF1A${item.error}`).join("\uFF1B") : ""}`
+    );
+    failure.recovery = recovery;
+    throw failure;
   }
 };
 var assertRootReadable = (scan) => {
@@ -469,8 +536,10 @@ var setSkillEnabled = async (home, id, enabled) => {
       moves.push({ id, from: disabledPath, to: disabledPath.slice(0, -".disabled".length) });
     }
   }
-  if (moves.length > 0) await applyMoves(moves);
-  return scanSkills(home);
+  if (moves.length > 0) await applyMoves(before.root.path, moves);
+  const after = await scanSkills(home);
+  assertPostcondition(after, enabled ? [id] : [], enabled ? [] : [id]);
+  return after;
 };
 var batchSetEnabled = async (home, enable, disable) => {
   const before = await scanSkills(home);
@@ -507,8 +576,9 @@ var batchSetEnabled = async (home, enable, disable) => {
       moves.push({ id, from: activePath, to: `${activePath}.disabled` });
     }
   }
-  if (moves.length > 0) await applyMoves(moves);
+  if (moves.length > 0) await applyMoves(before.root.path, moves);
   const after = await scanSkills(home);
+  assertPostcondition(after, enableIds, disableIds);
   return { ...after, changed: Array.from(new Set(moves.map((move) => move.id))) };
 };
 var bulkSetEnabled = async (home, enabled) => {
@@ -531,8 +601,10 @@ var bulkSetEnabled = async (home, enabled) => {
       }
     }
   }
-  if (moves.length > 0) await applyMoves(moves);
+  if (moves.length > 0) await applyMoves(before.root.path, moves);
   const after = await scanSkills(home);
+  const ids = Array.from(new Set([...before.skills, ...after.skills].map((skill) => skill.id)));
+  assertPostcondition(after, enabled ? ids : [], enabled ? [] : ids);
   return { ...after, changed: Array.from(new Set(moves.map((move) => move.id))) };
 };
 var resolveBoth = async (home, entryPath, keep) => {
@@ -555,33 +627,63 @@ var resolveBoth = async (home, entryPath, keep) => {
     throw new SkillsError("not-found", 404, "\u6CA1\u6709\u627E\u5230\u8FD9\u4E2A\u5165\u53E3\u51B2\u7A81\uFF0C\u8BF7\u91CD\u65B0\u626B\u63CF\u3002");
   }
   const backupPath = `${disabledPath}.conflict-${Date.now()}-${randomUUID().slice(0, 8)}`;
-  if (keep === "enabled") {
-    await applyMoves([{ id: skill.id, from: disabledPath, to: backupPath }]);
-  } else {
-    await applyMoves([{ id: skill.id, from: disabledPath, to: backupPath }]);
-    try {
-      await applyMoves([{ id: skill.id, from: activePath, to: disabledPath }]);
-    } catch (error) {
-      try {
-        await applyMoves([{ id: skill.id, from: backupPath, to: disabledPath }]);
-      } catch {
-      }
-      throw error;
-    }
-  }
+  await applyMoves(before.root.path, [
+    { id: skill.id, from: disabledPath, to: backupPath },
+    ...keep === "disabled" ? [{ id: skill.id, from: activePath, to: disabledPath }] : []
+  ]);
   const after = await scanSkills(home);
+  assertRootReadable(after);
+  if (!await exists(backupPath) || await exists(keep === "enabled" ? disabledPath : activePath) || !await exists(keep === "enabled" ? activePath : disabledPath)) {
+    throw new SkillsError("postcondition", 409, `\u5199\u5165\u540E\u72B6\u6001\u4E0D\u7B26\u5408\u9884\u671F\uFF0C\u53EF\u80FD\u5B58\u5728\u5916\u90E8\u4FEE\u6539\uFF1B\u8BF7\u91CD\u65B0\u626B\u63CF\uFF1A${skill.id}`);
+  }
   return { ...after, backupPath };
+};
+var assertPostcondition = (scan, enable, disable) => {
+  assertRootReadable(scan);
+  const wrong = [
+    ...enable.filter((id) => scan.skills.find((skill) => skill.id === id)?.state !== "enabled"),
+    ...disable.filter((id) => scan.skills.find((skill) => skill.id === id)?.state !== "disabled")
+  ];
+  if (wrong.length) throw new SkillsError("postcondition", 409, `\u5199\u5165\u540E\u72B6\u6001\u4E0D\u7B26\u5408\u9884\u671F\uFF0C\u53EF\u80FD\u5B58\u5728\u5916\u90E8\u4FEE\u6539\uFF1B\u8BF7\u91CD\u65B0\u626B\u63CF\uFF1A${wrong.join(", ")}`);
 };
 
 // src/core/translations.ts
+import path3 from "node:path";
+import { randomUUID as randomUUID3 } from "node:crypto";
+
+// src/core/store.ts
 import fs2 from "node:fs/promises";
 import path2 from "node:path";
-import { randomUUID as randomUUID2 } from "node:crypto";
+import { createHash as createHash2, randomUUID as randomUUID2 } from "node:crypto";
+var readSnapshot = async (file) => {
+  try {
+    return await fs2.readFile(file, "utf8");
+  } catch (error) {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  }
+};
+var revisionOf = (raw) => raw === null ? "missing" : createHash2("sha256").update(raw).digest("hex");
+var StoreConflict = class extends Error {
+};
+var replaceSnapshot = async (file, before, value) => {
+  const temporary = `${file}.${randomUUID2()}.tmp`;
+  try {
+    await fs2.mkdir(path2.dirname(file), { recursive: true, mode: 448 });
+    await fs2.writeFile(temporary, `${JSON.stringify(value, null, 2)}
+`, { encoding: "utf8", mode: 384, flag: "wx" });
+    if (await readSnapshot(file) !== before) throw new StoreConflict("\u6587\u4EF6\u5DF2\u5728\u5916\u90E8\u4FEE\u6539\uFF0C\u8BF7\u91CD\u65B0\u8BFB\u53D6\uFF1B\u539F\u6587\u4EF6\u672A\u8986\u76D6\u3002");
+    await fs2.rename(temporary, file);
+  } finally {
+    await fs2.unlink(temporary).catch((error) => {
+      if (error.code !== "ENOENT") throw error;
+    });
+  }
+};
+
+// src/core/translations.ts
 var DATA_DIR = [".config", "openchamber", "skills-manager"];
-var CACHE_FILE = "translations.json";
 var MAX_ENTRIES = 300;
-var MAX_NAME = 300;
-var MAX_DESCRIPTION = 8e3;
 var TranslationError = class extends Error {
   code;
   status;
@@ -592,89 +694,109 @@ var TranslationError = class extends Error {
     this.status = status;
   }
 };
-var empty = () => ({ version: 1, locale: "zh-CN", entries: {} });
-var cacheFile = (home) => path2.join(home, ...DATA_DIR, CACHE_FILE);
+var empty = () => ({ version: 1, locale: "zh-CN", entries: {}, requests: {} });
+var cacheFile = (home) => path3.join(home, ...DATA_DIR, "translations.json");
+var object = (value) => Boolean(value && typeof value === "object" && !Array.isArray(value));
+var validId = (id) => Boolean(id && id.length <= 128 && !["__proto__", "constructor", "prototype"].includes(id));
 var validateEntry = (value) => {
-  if (!value || typeof value !== "object") return null;
-  const record = value;
-  if (typeof record.hash !== "string" || typeof record.nameZh !== "string" || typeof record.descriptionZh !== "string" || typeof record.updatedAt !== "number") {
-    return null;
+  if (!object(value) || typeof value.hash !== "string" || !value.hash || value.hash.length > 128 || typeof value.nameZh !== "string" || !value.nameZh.trim() || value.nameZh.length > 300 || typeof value.descriptionZh !== "string" || value.descriptionZh.length > 8e3 || typeof value.updatedAt !== "number" || !Number.isFinite(value.updatedAt) || value.requestToken !== void 0 && (typeof value.requestToken !== "string" || value.requestToken.length > 128)) {
+    throw new Error("invalid entry");
   }
-  const hash = record.hash.slice(0, 128);
-  const nameZh = record.nameZh.trim().slice(0, MAX_NAME);
-  const descriptionZh = record.descriptionZh.trim().slice(0, MAX_DESCRIPTION);
-  if (!hash || !nameZh) return null;
-  return { hash, nameZh, descriptionZh, updatedAt: record.updatedAt };
+  return {
+    hash: value.hash,
+    nameZh: value.nameZh.trim(),
+    descriptionZh: value.descriptionZh.trim(),
+    updatedAt: value.updatedAt,
+    ...typeof value.requestToken === "string" ? { requestToken: value.requestToken } : {}
+  };
 };
-var readTranslations = async (home) => {
-  let raw;
+var parseCache = (raw) => {
+  if (raw === null) return empty();
   try {
-    raw = await fs2.readFile(cacheFile(home), "utf8");
-  } catch (error) {
-    if (error.code === "ENOENT") return empty();
-    throw new TranslationError("read-error", 500, "\u65E0\u6CD5\u8BFB\u53D6\u7FFB\u8BD1\u7F13\u5B58\uFF0C\u8BF7\u68C0\u67E5\u6587\u4EF6\u6743\u9650\u3002");
-  }
-  try {
-    const parsed = JSON.parse(raw);
-    if (parsed.version !== 1 || parsed.locale !== "zh-CN" || !parsed.entries || typeof parsed.entries !== "object") {
-      throw new Error("invalid cache");
-    }
+    const value = JSON.parse(raw);
+    if (!object(value) || value.version !== 1 || value.locale !== "zh-CN" || !object(value.entries) || value.requests !== void 0 && !object(value.requests)) throw new Error("invalid cache");
     const entries = {};
-    for (const [id, value] of Object.entries(parsed.entries)) {
-      if (!id || id.length > 128) continue;
-      const entry = validateEntry(value);
-      if (entry) entries[id] = entry;
+    const requests = {};
+    if (Object.keys(value.entries).length > MAX_ENTRIES || Object.keys(value.requests ?? {}).length > MAX_ENTRIES) throw new Error("too many entries");
+    for (const [id, item] of Object.entries(value.entries)) {
+      if (!validId(id)) throw new Error("invalid id");
+      entries[id] = validateEntry(item);
     }
-    return { version: 1, locale: "zh-CN", entries };
+    for (const [id, item] of Object.entries(value.requests ?? {})) {
+      if (!validId(id) || !object(item) || typeof item.hash !== "string" || !item.hash || item.hash.length > 128 || typeof item.token !== "string" || !item.token || item.token.length > 128) throw new Error("invalid request");
+      requests[id] = { hash: item.hash, token: item.token };
+    }
+    return { version: 1, locale: "zh-CN", entries, requests };
   } catch {
     throw new TranslationError("invalid-cache", 500, "\u7FFB\u8BD1\u7F13\u5B58\u6587\u4EF6\u635F\u574F\uFF1B\u539F\u6587\u4EF6\u672A\u4FEE\u6539\u3002");
   }
 };
-var writeTranslations = async (home, value) => {
-  if (!value || typeof value !== "object") {
-    throw new TranslationError("invalid-cache", 400, "\u7FFB\u8BD1\u7F13\u5B58\u683C\u5F0F\u4E0D\u6B63\u786E\u3002");
-  }
-  const record = value;
-  if (record.version !== 1 || record.locale !== "zh-CN" || !record.entries || typeof record.entries !== "object" || Array.isArray(record.entries)) {
-    throw new TranslationError("invalid-cache", 400, "\u7FFB\u8BD1\u7F13\u5B58\u683C\u5F0F\u4E0D\u6B63\u786E\u3002");
-  }
-  const rawEntries = Object.entries(record.entries);
-  if (rawEntries.length > MAX_ENTRIES) {
-    throw new TranslationError("invalid-cache", 400, "\u7FFB\u8BD1\u7F13\u5B58\u6761\u76EE\u8FC7\u591A\u3002");
-  }
-  const entries = {};
-  for (const [id, item] of rawEntries) {
-    if (!id || id.length > 128) continue;
-    const entry = validateEntry(item);
-    if (entry) entries[id] = entry;
-  }
-  const dir = path2.join(home, ...DATA_DIR);
-  const file = cacheFile(home);
-  const temporary = `${file}.${randomUUID2()}.tmp`;
+var readTranslations = async (home) => {
   try {
-    await fs2.mkdir(dir, { recursive: true, mode: 448 });
-    await fs2.writeFile(temporary, `${JSON.stringify({ version: 1, locale: "zh-CN", entries }, null, 2)}
-`, {
-      encoding: "utf8",
-      mode: 384
-    });
-    await fs2.rename(temporary, file);
-    const check = await readTranslations(home);
-    return check;
+    return parseCache(await readSnapshot(cacheFile(home)));
   } catch (error) {
-    try {
-      await fs2.unlink(temporary);
-    } catch {
+    if (error instanceof TranslationError) throw error;
+    throw new TranslationError("read-error", 500, "\u65E0\u6CD5\u8BFB\u53D6\u7FFB\u8BD1\u7F13\u5B58\uFF0C\u8BF7\u68C0\u67E5\u6587\u4EF6\u6743\u9650\u3002");
+  }
+};
+var updateCache = async (home, update) => {
+  try {
+    const before = await readSnapshot(cacheFile(home));
+    const cache = parseCache(before);
+    await update(cache);
+    if (Object.keys(cache.entries).length > MAX_ENTRIES || Object.keys(cache.requests ?? {}).length > MAX_ENTRIES) {
+      throw new TranslationError("invalid-cache", 400, "\u7FFB\u8BD1\u7F13\u5B58\u6761\u76EE\u8FC7\u591A\u3002");
     }
+    await replaceSnapshot(cacheFile(home), before, cache);
+    return await readTranslations(home);
+  } catch (error) {
+    if (error instanceof StoreConflict) throw new TranslationError("conflict", 409, error.message);
     if (error instanceof TranslationError) throw error;
     throw new TranslationError("write-error", 500, "\u4FDD\u5B58\u7FFB\u8BD1\u7F13\u5B58\u5931\u8D25\uFF0C\u8BF7\u68C0\u67E5\u76EE\u5F55\u6743\u9650\u3002");
   }
 };
+var beginTranslations = async (home, items) => {
+  if (!Array.isArray(items) || !items.length || items.length > MAX_ENTRIES || items.some((item) => !object(item) || typeof item.id !== "string" || !validId(item.id) || typeof item.hash !== "string")) {
+    throw new TranslationError("invalid-request", 400, "\u7FFB\u8BD1\u8BF7\u6C42\u683C\u5F0F\u4E0D\u6B63\u786E\u3002");
+  }
+  return updateCache(home, async (cache) => {
+    const scan = await scanSkills(home);
+    if (scan.root.error) throw new TranslationError("read-error", 409, scan.root.error);
+    for (const item of items) {
+      const skill = scan.skills.find((skill2) => skill2.id === item.id);
+      if (!skill || !item.hash || skill.contentHash !== item.hash) throw new TranslationError("conflict", 409, "\u6280\u80FD\u6765\u6E90\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u626B\u63CF\u3002");
+      cache.requests[item.id] = { hash: item.hash, token: randomUUID3() };
+    }
+  });
+};
+var writeTranslations = async (home, value) => {
+  if (!object(value) || value.version !== 1 || value.locale !== "zh-CN" || !object(value.entries) || Object.keys(value.entries).length > MAX_ENTRIES) {
+    throw new TranslationError("invalid-cache", 400, "\u7FFB\u8BD1\u7F13\u5B58\u683C\u5F0F\u4E0D\u6B63\u786E\u3002");
+  }
+  const entries = {};
+  try {
+    for (const [id, item] of Object.entries(value.entries)) {
+      if (!validId(id)) throw new Error("invalid id");
+      const entry = validateEntry(item);
+      if (!entry.requestToken) throw new Error("missing request token");
+      entries[id] = entry;
+    }
+  } catch {
+    throw new TranslationError("invalid-cache", 400, "\u8BD1\u6587\u7F3A\u5C11\u6709\u6548\u7684\u8BF7\u6C42\u7248\u672C\uFF0C\u8BF7\u91CD\u65B0\u7FFB\u8BD1\u3002");
+  }
+  return updateCache(home, async (cache) => {
+    const scan = await scanSkills(home);
+    if (scan.root.error) throw new TranslationError("read-error", 409, scan.root.error);
+    for (const [id, entry] of Object.entries(entries)) {
+      const current = cache.requests?.[id];
+      if (!current || current.token !== entry.requestToken || current.hash !== entry.hash || scan.skills.find((skill) => skill.id === id)?.contentHash !== entry.hash || cache.entries[id]?.requestToken === entry.requestToken) continue;
+      cache.entries[id] = { ...entry, updatedAt: Date.now() };
+    }
+  });
+};
 
 // src/core/groups.ts
-import fs3 from "node:fs/promises";
-import path3 from "node:path";
-import { randomUUID as randomUUID3 } from "node:crypto";
+import path4 from "node:path";
 
 // src/shared/groups.ts
 var GROUP_LIMIT = 50;
@@ -748,18 +870,19 @@ var GroupError = class extends Error {
     this.status = status;
   }
 };
-var defaults = () => ({ version: 1, groups: [] });
-var groupsFile = (home) => path3.join(home, ...DATA_DIR2, GROUPS_FILE);
+var defaults = () => ({ version: 1, groups: [], revision: "missing" });
+var groupsFile = (home) => path4.join(home, ...DATA_DIR2, GROUPS_FILE);
 var readGroups = async (home) => {
   let raw;
   try {
-    raw = await fs3.readFile(groupsFile(home), "utf8");
+    raw = await readSnapshot(groupsFile(home));
   } catch (error) {
     if (error.code === "ENOENT") return defaults();
     throw new GroupError("read-error", 500, "\u65E0\u6CD5\u8BFB\u53D6\u5206\u7EC4\u914D\u7F6E\uFF0C\u8BF7\u68C0\u67E5\u6587\u4EF6\u6743\u9650\u3002");
   }
+  if (raw === null) return defaults();
   try {
-    return normalizeGroupsFile(JSON.parse(raw));
+    return { ...normalizeGroupsFile(JSON.parse(raw)), revision: revisionOf(raw) };
   } catch {
     throw new GroupError("invalid-groups", 500, "\u5206\u7EC4\u914D\u7F6E\u6587\u4EF6\u635F\u574F\uFF1B\u539F\u6587\u4EF6\u672A\u4FEE\u6539\uFF08~/.config/openchamber/skills-manager/groups.json\uFF09\u3002");
   }
@@ -774,23 +897,18 @@ var writeGroups = async (home, value) => {
     }
     throw new GroupError("invalid-groups", 400, "\u5206\u7EC4\u914D\u7F6E\u683C\u5F0F\u4E0D\u6B63\u786E\u3002");
   }
-  const dir = path3.join(home, ...DATA_DIR2);
   const file = groupsFile(home);
-  const temporary = `${file}.${randomUUID3()}.tmp`;
   try {
-    await fs3.mkdir(dir, { recursive: true, mode: 448 });
-    await fs3.writeFile(temporary, `${JSON.stringify(normalized, null, 2)}
-`, {
-      encoding: "utf8",
-      mode: 384
-    });
-    await fs3.rename(temporary, file);
+    const before = await readSnapshot(file);
+    const current = await readGroups(home);
+    const expected = value.revision ?? "missing";
+    if (expected !== current.revision || revisionOf(before) !== current.revision) {
+      throw new StoreConflict("\u5206\u7EC4\u914D\u7F6E\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u8BFB\u53D6\uFF1B\u539F\u6587\u4EF6\u672A\u8986\u76D6\u3002");
+    }
+    await replaceSnapshot(file, before, normalized);
     return await readGroups(home);
   } catch (error) {
-    try {
-      await fs3.unlink(temporary);
-    } catch {
-    }
+    if (error instanceof StoreConflict) throw new GroupError("conflict", 409, error.message);
     if (error instanceof GroupError) throw error;
     throw new GroupError("write-error", 500, "\u4FDD\u5B58\u5206\u7EC4\u914D\u7F6E\u5931\u8D25\uFF0C\u8BF7\u68C0\u67E5\u76EE\u5F55\u6743\u9650\u3002");
   }
@@ -911,6 +1029,11 @@ var handle = async (req, res) => {
     json(res, 200, await exclusive(() => readTranslations(HOME)));
     return;
   }
+  if (url.pathname === "/translations/begin" && req.method === "POST") {
+    const body = await readBody(req);
+    json(res, 200, await exclusive(() => beginTranslations(HOME, body.items)));
+    return;
+  }
   if (url.pathname === "/translations" && req.method === "POST") {
     const body = await readBody(req);
     json(res, 200, await exclusive(() => writeTranslations(HOME, body)));
@@ -933,7 +1056,8 @@ var server = http.createServer((req, res) => {
       json(res, error.status, {
         error: error.message,
         code: error.code,
-        ...error instanceof SkillsError && error.conflicts ? { conflicts: error.conflicts } : {}
+        ...error instanceof SkillsError && error.conflicts ? { conflicts: error.conflicts } : {},
+        ...error instanceof SkillsError && error.recovery ? { recovery: error.recovery } : {}
       });
       return;
     }

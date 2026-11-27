@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, rm, stat, writeFile } from 'node:fs/promises';
+import fs, { mkdtemp, mkdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {
@@ -255,4 +255,207 @@ test('bulk operations cover the OpenCode directory', async (t) => {
   assert.deepEqual(groupOn.changed.sort(), ['alpha', 'beta']);
   assert.equal(await exists(alpha), true);
   assert.equal(await exists(beta), true);
+});
+
+test('directory and entry symlinks are not followed and block mutations', async (t) => {
+  const directory = await home();
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const outside = path.join(directory, 'outside');
+  await mkdir(outside);
+  const external = path.join(outside, 'SKILL.md');
+  await writeFile(external, skillText('Outside secret fixture', 'Must not be read'));
+  await symlink(outside, path.join(rootPath(directory), 'external'));
+  await symlink(external, path.join(rootPath(directory), 'flat.md'));
+  const alpha = await put(directory, 'alpha', skillText('Alpha', 'Allowed'));
+  const scan = await scanSkills(directory);
+  assert.deepEqual(scan.skills.map((skill) => skill.id), ['alpha']);
+  assert.match(scan.root.error!, /符号链接/);
+  await assert.rejects(setSkillEnabled(directory, 'alpha', false), { code: 'read-error' });
+  await assert.rejects(resolveBoth(directory, external, 'disabled'), { code: 'read-error' });
+  assert.equal(await exists(alpha), true);
+  assert.equal(await readFile(external, 'utf8'), skillText('Outside secret fixture', 'Must not be read'));
+  assert.equal(await exists(`${external}.disabled`), false);
+});
+
+test('symlinked roots are rejected even when the target is inside the synthetic home', async (t) => {
+  const directory = await home();
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const canonicalRoot = rootPath(directory);
+  const moved = path.join(directory, 'moved');
+  await fs.rename(canonicalRoot, moved);
+  await symlink(moved, canonicalRoot);
+  const scan = await scanSkills(directory);
+  assert.equal(scan.skills.length, 0);
+  assert.match(scan.root.error!, /符号链接/);
+  await assert.rejects(bulkSetEnabled(directory, false), { code: 'read-error' });
+});
+
+test('nested entries remain inventoried and bulk disable satisfies the postcondition', async (t) => {
+  const directory = await home();
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const parent = await put(directory, 'parent', skillText('Parent', 'Parent'));
+  const child = await put(directory, 'parent/child', skillText('Child', 'Child'));
+  let scan = await scanSkills(directory);
+  assert.equal(scan.skills.length, 2);
+  assert.equal(scan.skills.find((skill) => skill.id === 'child')?.advertised, false);
+  scan = await bulkSetEnabled(directory, false);
+  assert.equal(scan.summary.disabled, 2);
+  assert.equal(scan.summary.advertised, 0);
+  assert.equal(await exists(`${child}.disabled`), true);
+  assert.equal(await exists(`${parent}.disabled`), true);
+  scan = await bulkSetEnabled(directory, true);
+  assert.equal(scan.skills.every((skill) => skill.state === 'enabled'), true);
+  assert.equal(scan.skills.find((skill) => skill.id === 'child')?.advertised, false);
+});
+
+test('missing batch members prevent all partial group changes', async (t) => {
+  const directory = await home();
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const alpha = await put(directory, 'alpha', skillText('Alpha', 'Allowed'));
+  await assert.rejects(batchSetEnabled(directory, [], ['alpha', 'missing']), { code: 'not-found' });
+  assert.equal(await exists(alpha), true);
+  assert.equal(await exists(`${alpha}.disabled`), false);
+});
+
+test('no-clobber move preserves a target created after preflight', async (t) => {
+  const directory = await home();
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const alpha = await put(directory, 'alpha', skillText('Alpha', 'Allowed'));
+  const link = fs.link;
+  t.mock.method(fs, 'link', async (from, to) => {
+    if (from === alpha) await writeFile(String(to), 'external target', { flag: 'wx' });
+    return link(from, to);
+  });
+  await assert.rejects(setSkillEnabled(directory, 'alpha', false), { code: 'move-failed' });
+  assert.equal(await readFile(`${alpha}.disabled`, 'utf8'), 'external target');
+  assert.equal(await readFile(alpha, 'utf8'), skillText('Alpha', 'Allowed'));
+});
+
+test('partial link/unlink failure rolls back without deleting the original', async (t) => {
+  const directory = await home();
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const alpha = await put(directory, 'alpha', skillText('Alpha', 'Allowed'));
+  const unlink = fs.unlink;
+  t.mock.method(fs, 'unlink', async (file) => {
+    if (file === alpha) throw Object.assign(new Error('synthetic unlink failure'), { code: 'EACCES' });
+    return unlink(file);
+  });
+  await assert.rejects(setSkillEnabled(directory, 'alpha', false), (error: SkillsError) => {
+    assert.equal(error.code, 'move-failed');
+    assert.equal(error.recovery?.[0]?.sourceExists, true);
+    assert.equal(error.recovery?.[0]?.targetExists, false);
+    return true;
+  });
+  assert.equal(await exists(alpha), true);
+  assert.equal(await exists(`${alpha}.disabled`), false);
+});
+
+test('batch rollback failure reports residual paths and preserves both documents', async (t) => {
+  const directory = await home();
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const alpha = await put(directory, 'alpha', skillText('Alpha', 'Allowed'));
+  const beta = await put(directory, 'beta', skillText('Beta', 'Allowed'));
+  const link = fs.link;
+  t.mock.method(fs, 'link', async (from, to) => {
+    if (from === beta) {
+      await writeFile(alpha, 'external replacement', { flag: 'wx' });
+      throw new Error('synthetic second move failure');
+    }
+    return link(from, to);
+  });
+  await assert.rejects(bulkSetEnabled(directory, false), (error: SkillsError) => {
+    assert.equal(error.code, 'rollback-incomplete');
+    assert.match(error.message, /回滚不完整/);
+    assert.equal(error.recovery?.[0]?.sourceExists, true);
+    assert.equal(error.recovery?.[0]?.targetExists, true);
+    assert.ok(error.recovery?.[0]?.error);
+    return true;
+  });
+  assert.equal(await readFile(alpha, 'utf8'), 'external replacement');
+  assert.equal(await readFile(`${alpha}.disabled`, 'utf8'), skillText('Alpha', 'Allowed'));
+  assert.equal(await exists(beta), true);
+});
+
+test('conflict resolution backup restoration also uses no-clobber and reports failure', async (t) => {
+  const directory = await home();
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const alpha = await put(directory, 'alpha', skillText('Alpha', 'Current'));
+  const disabled = `${alpha}.disabled`;
+  await writeFile(disabled, 'old disabled content');
+  const link = fs.link;
+  t.mock.method(fs, 'link', async (from, to) => {
+    if (from === alpha) await writeFile(disabled, 'external replacement', { flag: 'wx' });
+    return link(from, to);
+  });
+  let backup = '';
+  await assert.rejects(resolveBoth(directory, alpha, 'disabled'), (error: SkillsError) => {
+    assert.equal(error.code, 'rollback-incomplete');
+    backup = error.recovery?.[0]?.to ?? '';
+    assert.match(backup, /\.conflict-/);
+    return true;
+  });
+  assert.equal(await readFile(disabled, 'utf8'), 'external replacement');
+  assert.equal(await readFile(backup, 'utf8'), 'old disabled content');
+  assert.equal(await exists(alpha), true);
+});
+
+test('a directory replaced with a symlink after scanning is rejected before moving', async (t) => {
+  const directory = await home();
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const alpha = await put(directory, 'alpha', skillText('Alpha', 'Internal'));
+  const outside = path.join(directory, 'outside');
+  await mkdir(outside);
+  const external = path.join(outside, 'SKILL.md');
+  await writeFile(external, skillText('External', 'Do not read or move'));
+  const open = fs.open;
+  t.mock.method(fs, 'open', async (file, ...args) => {
+    const handle = await open(file, ...args);
+    if (file === alpha) {
+      const read = handle.readFile.bind(handle);
+      t.mock.method(handle, 'readFile', async (...options) => {
+        const content = await read(...options);
+        await fs.rename(path.dirname(alpha), path.join(directory, 'saved-alpha'));
+        await symlink(outside, path.dirname(alpha));
+        return content;
+      });
+    }
+    return handle;
+  });
+  await assert.rejects(setSkillEnabled(directory, 'alpha', false), { code: 'unsafe-path' });
+  assert.equal(await readFile(external, 'utf8'), skillText('External', 'Do not read or move'));
+  assert.equal(await exists(`${external}.disabled`), false);
+});
+
+test('a failed second batch step restores the completed first step', async (t) => {
+  const directory = await home();
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const alpha = await put(directory, 'alpha', skillText('Alpha', 'Internal'));
+  const beta = await put(directory, 'beta', skillText('Beta', 'Internal'));
+  const link = fs.link;
+  t.mock.method(fs, 'link', async (from, to) => {
+    if (from === beta) throw new Error('synthetic second move failure');
+    return link(from, to);
+  });
+  await assert.rejects(bulkSetEnabled(directory, false), (error: SkillsError) => {
+    assert.equal(error.code, 'move-failed');
+    assert.equal(error.recovery?.[0]?.targetExists, false);
+    return true;
+  });
+  assert.equal(await exists(alpha), true);
+  assert.equal(await exists(beta), true);
+  assert.equal(await exists(`${alpha}.disabled`), false);
+});
+
+test('bulk postcondition rejects an enabled entry created during the move', async (t) => {
+  const directory = await home();
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const alpha = await put(directory, 'alpha', skillText('Alpha', 'Internal'));
+  const unlink = fs.unlink;
+  t.mock.method(fs, 'unlink', async (file) => {
+    await unlink(file);
+    if (file === alpha) await writeFile(path.join(rootPath(directory), 'new.md'), skillText('New', 'External addition'));
+  });
+  await assert.rejects(bulkSetEnabled(directory, false), { code: 'postcondition' });
+  assert.equal(await exists(`${alpha}.disabled`), true);
+  assert.equal(await exists(path.join(rootPath(directory), 'new.md')), true);
 });

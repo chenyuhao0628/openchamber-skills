@@ -34,14 +34,14 @@ import {
   type SkillSortMode,
   type SkillStateFilter,
 } from '../shared/filter.ts';
-import { TRANSLATION_SYSTEM, buildTranslationPrompt, parseTranslationResponse } from './translate.ts';
+import { TRANSLATION_SYSTEM, buildTranslationPrompt, collectTranslationEntries, translationBatches, type TranslationInput } from './translate.ts';
 import { installScrollbarActivity } from './scrollbar.ts';
 import css from './style.css';
 import native from '../../ui/native.css';
 import { applyDocumentLanguage, i18n, serverText } from './i18n.ts';
 
 const { t } = i18n;
-const host = connectHost({ requestTimeoutMs: 30_000 });
+const host = connectHost();
 const root = document.querySelector<HTMLElement>('#root');
 if (!root) throw new Error('Missing #root');
 installScrollbarActivity(document);
@@ -194,14 +194,25 @@ const parseTranslationCache = (value: unknown): TranslationCache => {
       nameZh: entry.nameZh.trim(),
       descriptionZh: entry.descriptionZh.trim(),
       updatedAt: entry.updatedAt,
+      ...(typeof entry.requestToken === 'string' ? { requestToken: entry.requestToken } : {}),
     };
   }
-  return { version: 1, locale: 'zh-CN', entries };
+  const requests: NonNullable<TranslationCache['requests']> = {};
+  if (record.requests && typeof record.requests === 'object') {
+    for (const [id, item] of Object.entries(record.requests)) {
+      if (item && typeof item === 'object' && typeof item.hash === 'string' && typeof item.token === 'string') requests[id] = { hash: item.hash, token: item.token };
+    }
+  }
+  return { version: 1, locale: 'zh-CN', entries, requests };
 };
 
 const parseGroups = (value: unknown): SkillGroup[] => {
   try {
-    return normalizeGroupsFile(value).groups;
+    const parsed = normalizeGroupsFile(value);
+    const revision = (value as { revision?: unknown }).revision;
+    if (typeof revision !== 'string') throw new Error('分组配置缺少版本，请重新读取。');
+    groupsRevision = revision;
+    return parsed.groups;
   } catch (error) {
     throw new ServiceError(error instanceof Error ? serverText(error.message) ?? error.message : t('分组配置格式不正确。'), 'parse', []);
   }
@@ -345,6 +356,7 @@ let pendingBulk: boolean | null = null;
 let pendingOnlyGroup: SkillGroup | null = null;
 let selectedGroup: string | null = null;
 let groups: SkillGroup[] = [];
+let groupsRevision = 'missing';
 let groupsError: string | null = null;
 let groupsLoading = true;
 let groupDraft: GroupDraft | null = null;
@@ -904,7 +916,7 @@ const saveGroupDraft = async (): Promise<void> => {
   groupEditorError = null;
   render();
   try {
-    groups = parseGroups(await request('POST', '/groups', { version: 1, groups: next }));
+    groups = parseGroups(await request('POST', '/groups', { version: 1, groups: next, revision: groupsRevision }));
     groupsError = null;
     selectedGroup = id;
     pendingOnlyGroup = null;
@@ -936,7 +948,7 @@ const confirmDeleteGroup = async (): Promise<void> => {
   groupEditorError = null;
   render();
   try {
-    groups = parseGroups(await request('POST', '/groups', { version: 1, groups: next }));
+    groups = parseGroups(await request('POST', '/groups', { version: 1, groups: next, revision: groupsRevision }));
     groupsError = null;
     if (pendingOnlyGroup?.id === removed) pendingOnlyGroup = null;
     if (selectedGroup === removed) selectedGroup = null;
@@ -977,7 +989,7 @@ const confirmImportExamples = async (): Promise<void> => {
   groupEditorError = null;
   render();
   try {
-    groups = parseGroups(await request('POST', '/groups', { version: 1, groups: next }));
+    groups = parseGroups(await request('POST', '/groups', { version: 1, groups: next, revision: groupsRevision }));
     groupsError = null;
     notice = { text: t('已导入 {count} 个示例分组。', { count: added.length }), tone: 'success' };
   } catch (error) {
@@ -1311,7 +1323,7 @@ const renderGroupBar = (): void => {
     .map((id) => current.skills.find((skill) => skill.id === id))
     .filter((skill): skill is SkillView => Boolean(skill));
   const conflict = skills.some((skill) => skill.state === 'conflict');
-  const blocked = rootBlocked() || conflict || available.length === 0;
+  const blocked = rootBlocked() || conflict || available.length === 0 || missing.length > 0;
   const bar = el('div', 'sk-groupbar');
   const text = el('div', 'sk-groupbar-text');
   text.append(el('strong', '', group.name), el('span', 'sk-group-state', t('{count} 个 · {state}', { count: available.length, state: groupState(group) })));
@@ -1330,7 +1342,7 @@ const renderGroupBar = (): void => {
 
 const runGroup = async (group: SkillGroup, enabled: boolean): Promise<void> => {
   if (!data || busy) return;
-  const ids = groupSkillIds(group);
+  const ids = [...group.skillIds];
   if (ids.length === 0) return;
   busy = `group:${group.id}:${enabled ? 'on' : 'off'}`;
   pendingOnlyGroup = null;
@@ -1375,8 +1387,8 @@ const applyOnlyGroup = async (): Promise<void> => {
   if (!data || busy || !pendingOnlyGroup) return;
   const group = pendingOnlyGroup;
   pendingOnlyGroup = null;
-  const enable = groupSkillIds(group);
-  const missing = group.skillIds.filter((id) => !enable.includes(id));
+  const enable = [...group.skillIds];
+  const missing = enable.filter((id) => !data!.skills.some((skill) => skill.id === id));
   if (enable.length === 0 || missing.length > 0) {
     notice = { text: t('分组里有缺失技能，未执行。'), tone: 'error' };
     render();
@@ -1674,36 +1686,34 @@ const loadSkills = async (showLoading = false, silent = false): Promise<void> =>
   }
 };
 
-const saveTranslations = async (): Promise<void> => {
-  try {
-    translations = parseTranslationCache(await request('POST', '/translations', translations));
-    translationError = null;
-  } catch (error) {
-    translationError = describeError(error);
-  }
+let translationQueue: Promise<unknown> = Promise.resolve();
+const translationExclusive = <T>(action: () => Promise<T>): Promise<T> => {
+  const result = translationQueue.then(action, action);
+  translationQueue = result.catch(() => undefined);
+  return result;
 };
 
-const parseTranslationPrompt = (prompt: string): Map<string, { name: string; description: string }> => {
-  const requested = new Map<string, { name: string; description: string }>();
-  try {
-    const items: unknown = JSON.parse(prompt);
-    if (!Array.isArray(items)) return requested;
-    for (const item of items) {
-      if (!item || typeof item !== 'object') continue;
-      const value = item as Record<string, unknown>;
-      if (
-        typeof value.id === 'string' &&
-        typeof value.name === 'string' &&
-        typeof value.description === 'string'
-      ) {
-        requested.set(value.id, { name: value.name, description: value.description });
-      }
-    }
-  } catch {
-    // A prompt we did not build; the current skill is the only fallback.
-  }
-  return requested;
-};
+const saveTranslations = (prompt: string, text: string): Promise<string[]> => translationExclusive(async () => {
+  const entries = collectTranslationEntries(prompt, text, data?.skills ?? []);
+  if (!Object.keys(entries).length) return [];
+  translations = parseTranslationCache(await request('POST', '/translations', { version: 1, locale: 'zh-CN', entries }));
+  translationError = null;
+  return Object.keys(entries).filter((id) => translations.entries[id]?.requestToken === entries[id].requestToken);
+});
+
+const prepareTranslation = (skills: SkillView[]): Promise<string> => translationExclusive(async () => {
+  buildTranslationPrompt(skills.map((skill) => ({ id: skill.id, name: skill.name, description: skill.description,
+    hash: skill.contentHash, requestToken: '0'.repeat(36) })));
+  const cache = parseTranslationCache(await request('POST', '/translations/begin', {
+    items: skills.map((skill) => ({ id: skill.id, hash: skill.contentHash })),
+  }));
+  translations = cache;
+  return buildTranslationPrompt(skills.map((skill) => {
+    const version = cache.requests?.[skill.id];
+    if (!version || version.hash !== skill.contentHash) throw new Error('翻译请求版本已变化，请重试。');
+    return { id: skill.id, name: skill.name, description: skill.description, hash: version.hash, requestToken: version.token };
+  }));
+});
 
 const applyLateTranslation = async (late: LateGenerateResult): Promise<void> => {
   if (late.request.system !== TRANSLATION_SYSTEM) return;
@@ -1719,28 +1729,19 @@ const applyLateTranslation = async (late: LateGenerateResult): Promise<void> => 
     if (pendingLateTranslations.length < 8) pendingLateTranslations.push(late);
     return;
   }
-  const requested = parseTranslationPrompt(late.request.prompt);
-  const parsed = parseTranslationResponse(late.result.text);
-  let changed = false;
-  for (const item of parsed) {
-    const skill = data.skills.find((candidate) => candidate.id === item.id);
-    if (!skill) continue;
-    const original = requested.get(skill.id);
-    if (original && (original.name !== skill.name || original.description !== skill.description)) continue;
-    translations.entries[skill.id] = {
-      hash: skill.contentHash,
-      nameZh: item.nameZh,
-      descriptionZh: item.descriptionZh,
-      updatedAt: Date.now(),
-    };
-    changed = true;
+  try {
+    const accepted = await saveTranslations(late.request.prompt, late.result.text);
+    if (!accepted.length) return;
+  } catch (error) {
+    translationError = describeError(error);
+    notice = { text: translationError, tone: 'error' };
+    render();
+    return;
   }
-  if (!changed) return;
   if (!translationPreferenceSet) {
     displayMode = 'translated';
     translationPreferenceSet = true;
   }
-  await saveTranslations();
   if (!translating) {
     notice = translationError
       ? { text: t('翻译已补全，但缓存保存失败：{error}', { error: translationError }), tone: 'warning' }
@@ -1766,38 +1767,23 @@ const translateMissing = async (): Promise<void> => {
   let failed = 0;
   let aborted = false;
   try {
-    for (let index = 0; index < pending.length; index += 4) {
-      const batch = pending.slice(index, index + 4);
+    const batches = translationBatches(pending.map((skill) => ({ ...skill, hash: skill.contentHash, requestToken: '0'.repeat(36) })));
+    for (const batch of batches) {
       let remaining = batch;
+      const requested = JSON.parse(await prepareTranslation(batch)) as TranslationInput[];
       for (let attempt = 0; attempt < 2 && remaining.length > 0; attempt += 1) {
+        const prompt = buildTranslationPrompt(requested.filter((item) => remaining.some((skill) => skill.id === item.id)));
         const generated = await host.generate({
-          prompt: buildTranslationPrompt(remaining.map((skill) => ({
-            id: skill.id,
-            name: skill.name,
-            description: skill.description,
-          }))),
+          prompt,
           system: TRANSLATION_SYSTEM,
           maxOutputTokens: 2048,
         });
-        const parsed = parseTranslationResponse(generated.text);
-        const accepted = new Set<string>();
-        for (const item of parsed) {
-          const skill = remaining.find((candidate) => candidate.id === item.id);
-          if (!skill) continue;
-          translations.entries[skill.id] = {
-            hash: skill.contentHash,
-            nameZh: item.nameZh,
-            descriptionZh: item.descriptionZh,
-            updatedAt: Date.now(),
-          };
-          accepted.add(skill.id);
-        }
+        const accepted = new Set(await saveTranslations(prompt, generated.text));
         remaining = remaining.filter((skill) => !accepted.has(skill.id));
       }
       failed += remaining.length;
       done += batch.length - remaining.length;
       translationProgress = { done, total: pending.length };
-      await saveTranslations();
       render();
     }
   } catch (error) {
@@ -1827,25 +1813,18 @@ const translateSingle = async (skill: SkillView): Promise<void> => {
   notice = { text: t('正在重译「{name}」…', { name: skill.name }), tone: 'info' };
   render();
   try {
+    const prompt = await prepareTranslation([skill]);
     const generated = await host.generate({
-      prompt: buildTranslationPrompt([{ id: skill.id, name: skill.name, description: skill.description }]),
+      prompt,
       system: TRANSLATION_SYSTEM,
       maxOutputTokens: 1024,
     });
-    const parsed = parseTranslationResponse(generated.text);
-    const match = parsed.find((item) => item.id === skill.id) ?? (parsed.length === 1 ? parsed[0] : null);
-    if (!match) {
+    const accepted = await saveTranslations(prompt, generated.text);
+    if (!accepted.includes(skill.id)) {
       notice = { text: t('未能解析「{name}」的翻译结果，请重试。', { name: skill.name }), tone: 'warning' };
     } else {
-      translations.entries[skill.id] = {
-        hash: skill.contentHash,
-        nameZh: match.nameZh,
-        descriptionZh: match.descriptionZh,
-        updatedAt: Date.now(),
-      };
       displayMode = 'translated';
       translationPreferenceSet = true;
-      await saveTranslations();
       if (translationError) {
         notice = { text: t('翻译完成，但缓存保存失败：{error}', { error: translationError }), tone: 'warning' };
       } else {

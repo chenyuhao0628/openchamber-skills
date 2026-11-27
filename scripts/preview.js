@@ -33,6 +33,7 @@ const fixtures = [
 const translations = {
   version: 1,
   locale: 'zh-CN',
+  requests: {},
   entries: Object.fromEntries(
     fixtures.map((item) => [
       item.id,
@@ -51,6 +52,8 @@ const defaultGroups = [
   { id: 'browser', name: '浏览器', skillIds: ['browser-skill'] },
 ];
 let groups = defaultGroups.map((group) => ({ ...group, skillIds: [...group.skillIds] }));
+if (params.has('missing')) groups[0].skillIds.push('missing-fixture');
+let groupsRevision = 'fixture-0';
 
 const initialStates = () => {
   const states = Object.fromEntries(fixtures.map((item) => [item.id, true]));
@@ -216,6 +219,14 @@ window.addEventListener('message', (event) => {
     ready();
     return;
   }
+  if (message.type === 'generate') {
+    const items = JSON.parse(message.payload.prompt).map((item) => {
+      const fixture = fixtures.find((fixture) => fixture.id === item.id);
+      return { id: item.id, nameZh: fixture?.zhName ?? item.name, descriptionZh: fixture?.zhDescription ?? item.description };
+    });
+    send(event.source, message.id, { text: JSON.stringify({ items }) });
+    return;
+  }
   if (message.type !== 'service-request') {
     send(event.source, message.id, {});
     return;
@@ -231,11 +242,20 @@ window.addEventListener('message', (event) => {
     return;
   }
   if (method === 'POST' && path === '/translations') {
+    const input = JSON.parse(body);
+    for (const [id, entry] of Object.entries(input.entries)) {
+      if (translations.requests[id]?.token === entry.requestToken && translations.requests[id]?.hash === entry.hash) translations.entries[id] = entry;
+    }
+    reply(event.source, message.id, 200, translations);
+    return;
+  }
+  if (method === 'POST' && path === '/translations/begin') {
+    for (const item of JSON.parse(body).items) translations.requests[item.id] = { hash: item.hash, token: crypto.randomUUID() };
     reply(event.source, message.id, 200, translations);
     return;
   }
   if (method === 'GET' && path === '/groups') {
-    reply(event.source, message.id, 200, { version: 1, groups });
+    reply(event.source, message.id, 200, { version: 1, groups, revision: groupsRevision });
     return;
   }
   if (method === 'POST' && path === '/groups') {
@@ -244,8 +264,13 @@ window.addEventListener('message', (event) => {
       reply(event.source, message.id, 400, { error: '分组配置格式不正确。', code: 'invalid-groups' });
       return;
     }
+    if (input.revision !== groupsRevision) {
+      reply(event.source, message.id, 409, { error: '分组配置已变化，请重新读取。', code: 'conflict' });
+      return;
+    }
     groups = input.groups;
-    reply(event.source, message.id, 200, { version: 1, groups });
+    groupsRevision = crypto.randomUUID();
+    reply(event.source, message.id, 200, { version: 1, groups, revision: groupsRevision });
     return;
   }
   if (method === 'POST' && path === '/skills/toggle') {
@@ -286,6 +311,10 @@ window.addEventListener('message', (event) => {
     const input = body ? JSON.parse(body) : {};
     const enable = Array.isArray(input.enable) ? input.enable : [];
     const disable = Array.isArray(input.disable) ? input.disable : [];
+    if ([...enable, ...disable].some((id) => !data.skills.some((skill) => skill.id === id))) {
+      reply(event.source, message.id, 404, { error: '分组里有缺失技能，未执行。', code: 'not-found' });
+      return;
+    }
     for (const id of enable) states[id] = true;
     for (const id of disable) states[id] = false;
     resolved = true;
@@ -366,6 +395,34 @@ document.querySelector('#save-group').onclick = async () => {
   audit.textContent = `保存测试：${groups.map((group) => group.name).join(' / ')}`;
 };
 document.querySelector('#reload').onclick = show;
+
+const layoutAudit = document.createElement('output');
+layoutAudit.id = 'layout-audit';
+layoutAudit.style.cssText = 'display:block;text-align:center;font-size:11px';
+audit.after(layoutAudit);
+let layoutObserver;
+frame.addEventListener('load', () => {
+  layoutObserver?.disconnect();
+  const doc = frame.contentDocument;
+  const slot = doc?.querySelector('.sk-search-slot');
+  const control = slot?.querySelector('input');
+  const filters = doc?.querySelector('.sk-toolbar-selects');
+  if (!slot || !control || !filters) {
+    layoutAudit.textContent = 'layout FAIL: missing toolbar controls';
+    return;
+  }
+  const checkLayout = () => {
+    const search = slot.getBoundingClientRect();
+    const input = control.getBoundingClientRect();
+    const gap = filters.getBoundingClientRect().top - search.bottom;
+    const valid = input.height > 0 && search.height <= input.height + 8 && gap >= 0 && gap <= 12;
+    layoutAudit.textContent = `layout ${valid ? 'PASS' : 'FAIL'} · slot ${search.height}px · input ${input.height}px · gap ${gap}px`;
+    console.assert(valid, layoutAudit.textContent);
+  };
+  checkLayout();
+  layoutObserver = new frame.contentWindow.ResizeObserver(checkLayout);
+  layoutObserver.observe(slot);
+});
 
 paint();
 show();

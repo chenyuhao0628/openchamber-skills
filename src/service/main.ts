@@ -8,7 +8,7 @@ import {
   scanSkills,
   setSkillEnabled,
 } from '../core/skills.ts';
-import { TranslationError, readTranslations, writeTranslations } from '../core/translations.ts';
+import { TranslationError, beginTranslations, readTranslations, writeTranslations } from '../core/translations.ts';
 import { GroupError, readGroups, writeGroups } from '../core/groups.ts';
 
 const port = Number(process.env.OPENCHAMBER_SERVICE_PORT);
@@ -134,6 +134,11 @@ const handle = async (req: http.IncomingMessage, res: http.ServerResponse): Prom
     json(res, 200, await exclusive(() => readTranslations(HOME)));
     return;
   }
+  if (url.pathname === '/translations/begin' && req.method === 'POST') {
+    const body = await readBody(req);
+    json(res, 200, await exclusive(() => beginTranslations(HOME, body.items)));
+    return;
+  }
   if (url.pathname === '/translations' && req.method === 'POST') {
     const body = await readBody(req);
     json(res, 200, await exclusive(() => writeTranslations(HOME, body)));
@@ -158,6 +163,7 @@ const server = http.createServer((req, res) => {
         error: error.message,
         code: error.code,
         ...(error instanceof SkillsError && error.conflicts ? { conflicts: error.conflicts } : {}),
+        ...(error instanceof SkillsError && error.recovery ? { recovery: error.recovery } : {}),
       });
       return;
     }
