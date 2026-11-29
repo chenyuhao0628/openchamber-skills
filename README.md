@@ -33,7 +33,13 @@ In OpenChamber, open **Settings → Extensions → Add extension** and paste:
 https://github.com/chenyuhao0628/openchamber-skills
 ```
 
-Version **0.5.1**, verified **2026-11-27**. Requires OpenChamber **2.7.0 or newer**, using SDK **^2.8.1** (locked to 2.8.1). The `model` capability is used only for the optional translation action; permissions have not expanded.
+Version **0.5.2**, verified **2026-11-29**. Requires OpenChamber **2.7.0 or newer**, using SDK **^2.8.1** (locked to 2.8.1). The `model` capability is used only for the optional translation action; permissions have not expanded.
+
+### 0.5.2 symlink false positives
+
+A symlink anywhere in the skill tree no longer marks the whole root as unreadable. Resource links (`references/`, `scripts/`, `_icon.svg`, …) are ignored, so they cannot block other skills. An entry file that is itself a symlink is listed as **External link (read-only)**: the target's frontmatter is read for display only, while the switch, group actions, bulk operations and conflict resolution never write through the link. A symlinked skill root or configuration parent is still rejected.
+
+Read-only scan of the real global directory: 37 skills, 15 external links, 0 read errors and 0 blocking conflicts; every editable group resolves its members. Release-clone validation: `npm ci`, `npm run typecheck`, `npm test` (build plus **55/55 tests**) and `git diff --check` passed. No real skill file was renamed.
 
 ### 0.5.1 dropdown fix
 
@@ -49,7 +55,7 @@ The synthetic preview's **测试筛选与排序** button exercises the real bund
 - Normal and late translations must match the original request ID, name, description, content hash and a persisted per-item request ticket. `/translations/begin` reserves tickets before generation; `/translations` merges item patches into the latest cache. Newer tickets supersede older requests, retries retain their tickets, and duplicate delivery cannot replace the first saved result. Legacy results without tickets are ignored; existing cached translations remain readable.
 - Group saves require the revision returned by the preceding read. Stale windows are rejected instead of overwriting newer groups. Group operations submit all member IDs; any missing member blocks the entire batch before changes.
 - Group and translation stores validate the existing file and recheck its raw snapshot immediately before replacing it. External corruption is preserved and reported rather than silently reset.
-- The canonical fixed skill root is enforced during scanning, reading and moving. A symlinked root or configuration parent is rejected. Visible file/directory symlinks are skipped, including links into the root, and block writes until removed; linked skill bodies are not read.
+- The canonical fixed skill root is enforced during scanning, reading and moving, and a symlinked root or configuration parent is rejected. 0.5.0 originally skipped every visible symlink and blocked writes until the links were removed; 0.5.2 narrows that to entry links, which are read-only, and ignores resource links.
 - Nested entries remain inventoried even below an enabled parent. Children shadowed by a parent are not counted as model-visible. Bulk operations cover all scanned entries and rescan to verify their final state. Remaining directories beyond the six-level scan limit block writes rather than reporting incomplete work as success.
 - Moves and conflict recovery create a hard link without clobbering the destination, then remove the original directory entry. Skill bodies are never edited. Unsupported hard links fail safely without falling back to overwriting `rename`. Incomplete rollback returns `rollback-incomplete` and `recovery` paths/existence/error details; copies and conflict backups remain available for manual recovery.
 - There is no cross-process lock, cross-file transaction, or OS-level CAS. Path/inode checks and snapshot comparisons cannot eliminate the final interval between system calls. A process crash between link and unlink may leave both entries; rescan and inspect them. Real host reload, late-result delivery after closing the panel, and actual OpenCode model visibility still require separate manual acceptance.
@@ -64,7 +70,7 @@ Release-clone validation: `npm ci`, `npm run typecheck`, `npm test` (build plus 
 
 ## 简体中文
 
-当前版本 **0.5.1**，核对日期 **2026-11-27**。面板文案跟随宿主语言在简体中文和英文间切换。只管理 OpenCode 全局技能目录 `~/.config/opencode/skills`：按入口文档启停、状态筛选与估算 Token 排序、中文翻译与单技能重译、按可编辑的联动分组批量开关（支持成员步骤顺序微调），并检查入口冲突。不改写技能正文，不新增技能，不碰其他 agent 的技能目录。
+当前版本 **0.5.2**，核对日期 **2026-11-29**。面板文案跟随宿主语言在简体中文和英文间切换。只管理 OpenCode 全局技能目录 `~/.config/opencode/skills`：按入口文档启停、状态筛选与估算 Token 排序、中文翻译与单技能重译、按可编辑的联动分组批量开关（支持成员步骤顺序微调），并检查入口冲突。不改写技能正文，不新增技能，不碰其他 agent 的技能目录。
 
 ## 安装
 
@@ -73,6 +79,10 @@ Release-clone validation: `npm ci`, `npm run typecheck`, `npm test` (build plus 
 ```text
 https://github.com/chenyuhao0628/openchamber-skills
 ```
+
+0.5.2 修正符号链接误报：技能目录里的资源链接（`references/`、`scripts/`、`_icon.svg` 等）不再把整个根目录判为不可读，也不再连坐其他技能。入口文件本身是链接时按“外部链接（只读）”列出，只读取目标 frontmatter 用于展示；单个开关、分组、批量与冲突处理都跳过或拒绝写入，链接目标保持原样。根目录或配置父目录是链接时仍拒绝扫描。
+
+真实目录只读扫描：37 个技能、15 个外部链接、0 项读取错误、0 项阻断，所有分组不再报缺失。0.5.2 发布克隆验证：`npm ci`、`npm run typecheck`、`npm test`（构建及 **55/55 项测试**）、`git diff --check` 通过；未执行真实改名。
 
 0.5.1 修复状态与排序下拉框“选中不变、切回默认像卡住”的问题：在两个 `onChange` 中通过 `.update({ value })` 回写 SDK 受控选择器，保持显示标签、选中标记与实际筛选/排序同步。权限范围不变。
 
@@ -173,14 +183,14 @@ OpenCode 的扫描器只认名为 `SKILL.md` 的文件和源根目录的 `*.md`�
 | 范围 | 是否处理 |
 | --- | --- |
 | `~/.config/opencode/skills` | 是 |
-| `~/.claude/skills`、`~/.agents/skills` | 否，完全不读取 |
+| `~/.claude/skills`、`~/.agents/skills` | 否，不扫描、不写入；仅当技能目录里的入口文件是指向它们的链接时，读取该链接目标的 frontmatter 用于只读展示 |
 | 项目 `.opencode/skills` | 否 |
 | `opencode.json` 里的自定义 `skills` 路径 | 否 |
 | 内置技能、远程 catalog、MCP 工具 | 否 |
 
 两个内置技能 `opencode`、`report` 不是文件入口，不能用本扩展的改名开关关闭。
 
-以规范化 HOME 下固定技能根为边界。根或配置父目录为符号链接时拒绝扫描；扫描范围中的目录/文件符号链接（包括根内链接）不跟随，提示并阻止写入。扫描、读取、每一步移动及回滚复核路径，不读取链接目标的技能正文，不扩大管理范围。
+以规范化 HOME 下固定技能根为边界。根或配置父目录为符号链接时拒绝扫描。扫描不跟随目录链接；入口文件是链接时只读取目标 frontmatter 用于列表展示，标记“外部链接（只读）”，开关、分组、批量与冲突处理都不写入；其他资源链接忽略，不影响同目录真实入口的开关。改名、回滚和冲突恢复仍逐步复核路径，只操作技能根内的普通文件。
 
 ## 限制
 

@@ -29,6 +29,7 @@ export type SkillView = {
   name: string;
   description: string;
   state: SkillState;
+  external: boolean;
   advertised: boolean;
   autoInvokeOff: boolean;
   activePaths: string[];

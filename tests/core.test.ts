@@ -257,24 +257,52 @@ test('bulk operations cover the OpenCode directory', async (t) => {
   assert.equal(await exists(beta), true);
 });
 
-test('directory and entry symlinks are not followed and block mutations', async (t) => {
+test('linked entries are listed read-only while resource links do not block writes', async (t) => {
   const directory = await home();
   t.after(() => rm(directory, { recursive: true, force: true }));
   const outside = path.join(directory, 'outside');
-  await mkdir(outside);
-  const external = path.join(outside, 'SKILL.md');
-  await writeFile(external, skillText('Outside secret fixture', 'Must not be read'));
+  await mkdir(path.join(outside, 'skill'), { recursive: true });
+  const external = path.join(outside, 'skill', 'SKILL.md');
+  await writeFile(external, skillText('Outside', 'Linked skill'));
+  const alpha = await put(directory, 'alpha', skillText('Alpha', 'Allowed'));
+
+  await mkdir(path.join(rootPath(directory), 'linked'));
+  await symlink(external, path.join(rootPath(directory), 'linked', 'SKILL.md'));
+  await symlink(path.join(outside, 'skill'), path.join(rootPath(directory), 'alpha', 'references'));
   await symlink(outside, path.join(rootPath(directory), 'external'));
   await symlink(external, path.join(rootPath(directory), 'flat.md'));
-  const alpha = await put(directory, 'alpha', skillText('Alpha', 'Allowed'));
+
   const scan = await scanSkills(directory);
-  assert.deepEqual(scan.skills.map((skill) => skill.id), ['alpha']);
-  assert.match(scan.root.error!, /符号链接/);
-  await assert.rejects(setSkillEnabled(directory, 'alpha', false), { code: 'read-error' });
-  await assert.rejects(resolveBoth(directory, external, 'disabled'), { code: 'read-error' });
-  assert.equal(await exists(alpha), true);
-  assert.equal(await readFile(external, 'utf8'), skillText('Outside secret fixture', 'Must not be read'));
+  assert.equal(scan.root.error, null);
+  assert.deepEqual(scan.skills.map((skill) => skill.id), ['alpha', 'flat', 'linked']);
+  const linked = scan.skills.find((skill) => skill.id === 'linked');
+  assert.equal(linked?.external, true);
+  assert.equal(linked?.name, 'Outside');
+  assert.equal(linked?.state, 'enabled');
+  assert.equal(linked?.advertised, true);
+  assert.equal(scan.skills.find((skill) => skill.id === 'flat')?.external, true);
+  assert.equal(scan.skills.some((skill) => skill.id === 'skill'), false);
+
+  await setSkillEnabled(directory, 'alpha', false);
+  assert.equal(await exists(`${alpha}.disabled`), true);
+
+  await assert.rejects(setSkillEnabled(directory, 'linked', false), { code: 'read-only' });
+  await assert.rejects(setSkillEnabled(directory, 'flat', false), { code: 'read-only' });
+  await assert.rejects(batchSetEnabled(directory, [], ['linked']), { code: 'read-only' });
+  assert.equal(await exists(external), true);
+  assert.equal(await readFile(external, 'utf8'), skillText('Outside', 'Linked skill'));
   assert.equal(await exists(`${external}.disabled`), false);
+  assert.equal(await exists(path.join(rootPath(directory), 'linked', 'SKILL.md.disabled')), false);
+
+  const on = await bulkSetEnabled(directory, true);
+  assert.deepEqual(on.changed, ['alpha']);
+  assert.equal(await exists(alpha), true);
+  assert.equal(await exists(external), true);
+
+  const off = await bulkSetEnabled(directory, false);
+  assert.deepEqual(off.changed, ['alpha']);
+  assert.equal(await exists(path.join(rootPath(directory), 'linked', 'SKILL.md')), true);
+  assert.equal(await exists(external), true);
 });
 
 test('symlinked roots are rejected even when the target is inside the synthetic home', async (t) => {

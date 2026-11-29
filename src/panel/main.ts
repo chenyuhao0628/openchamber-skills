@@ -117,6 +117,7 @@ const parseSkill = (value: unknown): SkillView | null => {
     description: asString(record.description),
     state: record.state,
     advertised: asBool(record.advertised),
+    external: record.external === true,
     autoInvokeOff: asBool(record.autoInvokeOff),
     activePaths: stringArray(record.activePaths),
     disabledPaths: stringArray(record.disabledPaths),
@@ -1324,19 +1325,26 @@ const renderGroupBar = (): void => {
   const skills = available
     .map((id) => current.skills.find((skill) => skill.id === id))
     .filter((skill): skill is SkillView => Boolean(skill));
+  const writable = skills.filter((skill) => !skill.external);
+  const external = skills.filter((skill) => skill.external);
   const conflict = skills.some((skill) => skill.state === 'conflict');
-  const blocked = rootBlocked() || conflict || available.length === 0 || missing.length > 0;
+  const blocked = rootBlocked() || conflict || available.length === 0 || missing.length > 0 || writable.length === 0;
   const bar = el('div', 'sk-groupbar');
   const text = el('div', 'sk-groupbar-text');
   text.append(el('strong', '', group.name), el('span', 'sk-group-state', t('{count} 个 · {state}', { count: available.length, state: groupState(group) })));
   if (missing.length > 0) text.append(el('p', 'sk-group-warning', t('缺失：{names}', { names: missing.join(', ') })));
+  if (external.length > 0) text.append(el('p', 'sk-group-warning', t('外部链接：{names}', { names: external.map((skill) => skill.id).join(', ') })));
   const actions = el('div', 'sk-groupbar-actions');
-  actions.append(
-    actionButton(t('启用整组'), () => void runGroup(group, true), false, blocked),
-    actionButton(t('关闭整组'), () => void runGroup(group, false), false, blocked),
-  );
+  const on = actionButton(t('启用整组'), () => void runGroup(group, true), false, blocked);
+  const off = actionButton(t('关闭整组'), () => void runGroup(group, false), false, blocked);
+  if (writable.length === 0) {
+    on.title = t('分组里只有外部链接技能，不能在这里开关。');
+    off.title = on.title;
+  }
+  actions.append(on, off);
   const only = actionButton(t('仅启用本组'), () => requestOnlyGroup(group), false, blocked || missing.length > 0);
   if (missing.length > 0) only.title = t('分组里有缺失技能，先处理后再仅启用本组');
+  else if (writable.length === 0) only.title = t('分组里只有外部链接技能，不能在这里开关。');
   actions.append(only);
   bar.append(text, actions);
   groupBarRoot.append(bar);
@@ -1344,8 +1352,12 @@ const renderGroupBar = (): void => {
 
 const runGroup = async (group: SkillGroup, enabled: boolean): Promise<void> => {
   if (!data || busy) return;
-  const ids = [...group.skillIds];
+  const ids = group.skillIds
+    .map((id) => data!.skills.find((skill) => skill.id === id))
+    .filter((skill): skill is SkillView => skill !== undefined && !skill.external)
+    .map((skill) => skill.id);
   if (ids.length === 0) return;
+  const skipped = group.skillIds.filter((id) => data!.skills.find((skill) => skill.id === id)?.external).length;
   busy = `group:${group.id}:${enabled ? 'on' : 'off'}`;
   pendingOnlyGroup = null;
   pendingBulk = null;
@@ -1356,8 +1368,11 @@ const runGroup = async (group: SkillGroup, enabled: boolean): Promise<void> => {
       enable: enabled ? ids : [],
       disable: enabled ? [] : ids,
     }));
+    const base = enabled
+      ? t('已启用「{name}」的 {count} 个技能。', { name: group.name, count: ids.length })
+      : t('已关闭「{name}」的 {count} 个技能。', { name: group.name, count: ids.length });
     notice = {
-      text: enabled ? t('已启用「{name}」的 {count} 个技能。', { name: group.name, count: ids.length }) : t('已关闭「{name}」的 {count} 个技能。', { name: group.name, count: ids.length }),
+      text: skipped > 0 ? `${base} ${t('已跳过 {count} 个外部链接技能。', { count: skipped })}` : base,
       tone: 'success',
     };
     void host.toast({ kind: 'success', message: enabled ? t('已启用「{name}」', { name: group.name }) : t('已关闭「{name}」', { name: group.name }) }).catch(() => undefined);
@@ -1374,9 +1389,12 @@ const runGroup = async (group: SkillGroup, enabled: boolean): Promise<void> => {
 
 const requestOnlyGroup = (group: SkillGroup): void => {
   if (!data || busy) return;
-  const available = groupSkillIds(group);
-  const missing = group.skillIds.filter((id) => !available.includes(id));
-  if (available.length === 0 || missing.length > 0) return;
+  const enable = group.skillIds
+    .map((id) => data!.skills.find((skill) => skill.id === id))
+    .filter((skill): skill is SkillView => skill !== undefined && !skill.external)
+    .map((skill) => skill.id);
+  const missing = group.skillIds.filter((id) => !data!.skills.some((skill) => skill.id === id));
+  if (enable.length === 0 || missing.length > 0) return;
   pendingOnlyGroup = group;
   pendingBulk = null;
   notice = null;
@@ -1389,22 +1407,27 @@ const applyOnlyGroup = async (): Promise<void> => {
   if (!data || busy || !pendingOnlyGroup) return;
   const group = pendingOnlyGroup;
   pendingOnlyGroup = null;
-  const enable = [...group.skillIds];
-  const missing = enable.filter((id) => !data!.skills.some((skill) => skill.id === id));
+  const enable = group.skillIds
+    .map((id) => data!.skills.find((skill) => skill.id === id))
+    .filter((skill): skill is SkillView => skill !== undefined && !skill.external)
+    .map((skill) => skill.id);
+  const missing = group.skillIds.filter((id) => !data!.skills.some((skill) => skill.id === id));
   if (enable.length === 0 || missing.length > 0) {
     notice = { text: t('分组里有缺失技能，未执行。'), tone: 'error' };
     render();
     return;
   }
   const memberIds = new Set(group.skillIds);
-  const disable = data.skills.filter((skill) => !memberIds.has(skill.id)).map((skill) => skill.id);
+  const disable = data.skills.filter((skill) => !memberIds.has(skill.id) && !skill.external).map((skill) => skill.id);
+  const skipped = data.skills.filter((skill) => skill.external).length;
   busy = `group-only:${group.id}`;
   notice = null;
   render();
   try {
     data = parseResponse(await request('POST', '/skills/batch', { enable, disable }));
+    const base = t('已仅启用「{name}」，关闭其他 {count} 个技能。', { name: group.name, count: disable.length });
     notice = {
-      text: t('已仅启用「{name}」，关闭其他 {count} 个技能。', { name: group.name, count: disable.length }),
+      text: skipped > 0 ? `${base} ${t('已跳过 {count} 个外部链接技能。', { count: skipped })}` : base,
       tone: 'success',
     };
     void host.toast({ kind: 'success', message: t('已仅启用「{name}」', { name: group.name }) }).catch(() => undefined);
@@ -1465,12 +1488,13 @@ const skillAction = (skill: SkillView): HTMLElement => {
   const note = el('span', 'sk-action-note');
   const top = el('div', 'sk-action-top');
   const blocked = rootBlocked();
+  const readOnly = skill.external;
 
   if (skill.state === 'conflict') {
-    note.textContent = blocked ? t('目录无法读取') : t('先处理冲突');
+    note.textContent = blocked ? t('目录无法读取') : readOnly ? t('外部链接（只读）') : t('先处理冲突');
     const button = el('button', 'sk-inline-button', t('处理冲突'));
     button.type = 'button';
-    button.disabled = Boolean(busy) || blocked;
+    button.disabled = Boolean(busy) || blocked || readOnly;
     button.addEventListener('click', () => {
       conflictRoot.scrollIntoView({ block: 'nearest' });
       conflictRoot.querySelector<HTMLButtonElement>('button')?.focus();
@@ -1482,15 +1506,15 @@ const skillAction = (skill: SkillView): HTMLElement => {
   }
 
   if (skill.state === 'mixed') {
-    note.textContent = blocked ? t('目录无法读取') : t('部分入口关闭');
+    note.textContent = blocked ? t('目录无法读取') : readOnly ? t('外部链接（只读）') : t('部分入口关闭');
     const actions = el('div', 'sk-mini-actions');
     const on = el('button', 'sk-inline-button', t('全部启用'));
     on.type = 'button';
-    on.disabled = Boolean(busy) || blocked;
+    on.disabled = Boolean(busy) || blocked || readOnly;
     on.addEventListener('click', () => void toggleSkill(skill, true));
     const off = el('button', 'sk-inline-button', t('全部关闭'));
     off.type = 'button';
-    off.disabled = Boolean(busy) || blocked;
+    off.disabled = Boolean(busy) || blocked || readOnly;
     off.addEventListener('click', () => void toggleSkill(skill, false));
     actions.append(on, off);
     appendSkillMenu(actions, skill);
@@ -1505,14 +1529,16 @@ const skillAction = (skill: SkillView): HTMLElement => {
   control.setAttribute('aria-checked', checked ? 'true' : 'false');
   control.setAttribute('aria-label', `${checked ? t('关闭') : t('开启')} ${skill.name}`);
   control.dataset.skillId = skill.id;
-  control.disabled = Boolean(busy) || blocked;
+  control.disabled = Boolean(busy) || blocked || readOnly;
+  if (readOnly) control.title = t('入口是符号链接，由其他目录管理。');
   control.append(el('span', 'sk-thumb'));
   control.addEventListener('click', () => {
     if (control.disabled) return;
     void toggleSkill(skill, !checked);
   });
 
-  if (checked) note.textContent = blocked ? t('目录无法读取') : skill.advertised ? t('模型可见') : t('模型不可见');
+  if (readOnly) note.textContent = t('外部链接（只读）');
+  else if (checked) note.textContent = blocked ? t('目录无法读取') : skill.advertised ? t('模型可见') : t('模型不可见');
   else note.textContent = blocked ? t('目录无法读取') : t('入口已关闭');
   top.append(control);
   appendSkillMenu(top, skill);
@@ -1534,6 +1560,7 @@ const renderSkill = (skill: SkillView, step = 0): HTMLElement => {
   }
   const translated = displayMode === 'translated' ? translationEntry(skill) : null;
   head.append(el('strong', 'sk-name', translated?.nameZh || skill.name), badge(stateText(skill), toneForState(skill)));
+  if (skill.external) head.append(badge(t('外部链接'), 'neutral'));
   const meta = el('div', 'sk-meta');
   if (translated) meta.append(el('span', 'sk-original-name', skill.name));
   meta.append(el('code', 'sk-id', skill.id));
@@ -1902,7 +1929,7 @@ const loadAll = async (showLoading = false): Promise<void> => {
 };
 
 const toggleSkill = async (skill: SkillView, enabled: boolean): Promise<void> => {
-  if (busy) return;
+  if (busy || skill.external) return;
   busy = `toggle:${skill.id}`;
   pendingBulk = null;
   pendingOnlyGroup = null;
@@ -1971,6 +1998,7 @@ const requestBulk = (enabled: boolean): void => {
 const applyBulk = async (): Promise<void> => {
   if (pendingBulk === null || busy) return;
   const enabled = pendingBulk;
+  const skipped = data ? data.skills.filter((skill) => skill.external).length : 0;
   pendingBulk = null;
   pendingOnlyGroup = null;
   busy = 'bulk';
@@ -1982,11 +2010,12 @@ const applyBulk = async (): Promise<void> => {
       ? ((raw as Record<string, unknown>).changed as unknown[]).filter((item): item is string => typeof item === 'string')
       : [];
     data = parseResponse(raw);
+    const base = enabled ? t('已启用 {count} 个技能。', { count: changed.length }) : t('已关闭 {count} 个技能。', { count: changed.length });
     notice = {
-      text: enabled ? t('已启用 {count} 个技能。', { count: changed.length }) : t('已关闭 {count} 个技能。', { count: changed.length }),
+      text: skipped > 0 ? `${base} ${t('已跳过 {count} 个外部链接技能。', { count: skipped })}` : base,
       tone: 'success',
     };
-    void host.toast({ kind: 'success', message: enabled ? t('已启用 {count} 个技能。', { count: changed.length }) : t('已关闭 {count} 个技能。', { count: changed.length }) }).catch(() => undefined);
+    void host.toast({ kind: 'success', message: base }).catch(() => undefined);
   } catch (error) {
     notice = { text: describeError(error), tone: 'error' };
     busy = null;

@@ -13,6 +13,7 @@ const makeSkill = (overrides: Partial<SkillView> & Pick<SkillView, 'id' | 'name'
   name: overrides.name,
   description: overrides.description ?? `${overrides.name} description`,
   state: overrides.state ?? 'enabled',
+  external: overrides.external ?? false,
   advertised: overrides.advertised ?? (overrides.state ?? 'enabled') === 'enabled',
   autoInvokeOff: overrides.autoInvokeOff ?? false,
   activePaths: overrides.activePaths ?? [`/tmp/skills/${overrides.id}/SKILL.md`],

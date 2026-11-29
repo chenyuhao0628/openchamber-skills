@@ -43,11 +43,14 @@ type Entry = {
   id: string;
   activePath: string | null;
   disabledPath: string | null;
+  external: boolean;
   frontmatter: Frontmatter;
   error: string | null;
   hash: string;
 };
 
+type EntryRef = { path: string; linked: boolean };
+type Classified = { entry: Dirent; kind: EntryKind; linked: boolean };
 type Move = { id: string; from: string; to: string };
 type EntryKind = 'file' | 'dir' | 'other';
 type Keep = 'enabled' | 'disabled';
@@ -211,10 +214,16 @@ const rootView = async (home: string): Promise<RootView> => {
   }
 };
 
-const classify = (entry: Dirent): EntryKind => {
-  if (entry.isFile()) return 'file';
-  if (entry.isDirectory()) return 'dir';
-  return 'other';
+const classify = async (directory: string, entry: Dirent): Promise<{ kind: EntryKind; linked: boolean }> => {
+  if (entry.isFile()) return { kind: 'file', linked: false };
+  if (entry.isDirectory()) return { kind: 'dir', linked: false };
+  if (!entry.isSymbolicLink()) return { kind: 'other', linked: false };
+  try {
+    const info = await fs.stat(path.join(directory, entry.name));
+    return { kind: info.isFile() ? 'file' : 'other', linked: true };
+  } catch {
+    return { kind: 'other', linked: true };
+  }
 };
 
 const assertSafePath = async (root: string, file: string, missing = false): Promise<void> => {
@@ -239,7 +248,24 @@ const assertSafePath = async (root: string, file: string, missing = false): Prom
   }
 };
 
-const readEntry = async (root: string, file: string): Promise<string> => {
+const readLinkedEntry = async (file: string): Promise<string> => {
+  const link = await fs.lstat(file);
+  if (!link.isSymbolicLink()) throw new SkillsError('conflict', 409, '读取期间入口已变化。');
+  const target = await fs.realpath(file);
+  const handle = await fs.open(target, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const info = await handle.stat();
+    if (!info.isFile() || info.size > MAX_SKILL_BYTES) throw new Error('入口不是普通文件或超过 2 MB');
+    const text = await handle.readFile('utf8');
+    if (await fs.realpath(file).catch(() => null) !== target) throw new SkillsError('conflict', 409, '读取期间入口已变化。');
+    return text;
+  } finally {
+    await handle.close();
+  }
+};
+
+const readEntry = async (root: string, file: string, linked: boolean): Promise<string> => {
+  if (linked) return readLinkedEntry(file);
   await assertSafePath(root, file);
   const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
@@ -257,21 +283,21 @@ const readEntry = async (root: string, file: string): Promise<string> => {
 const readFrontmatterFor = async (
   root: string,
   id: string,
-  activePath: string | null,
-  disabledPath: string | null,
+  active: EntryRef | null,
+  disabled: EntryRef | null,
 ): Promise<{ frontmatter: Frontmatter; error: string | null; hash: string }> => {
   let activeError: string | null = null;
-  if (activePath) {
+  if (active) {
     try {
-      const text = await readEntry(root, activePath);
+      const text = await readEntry(root, active.path, active.linked);
       return { frontmatter: parseFrontmatter(text, id), error: null, hash: createHash('sha256').update(text).digest('hex') };
     } catch (error) {
       activeError = describeFs(error);
     }
   }
-  if (disabledPath) {
+  if (disabled) {
     try {
-      const text = await readEntry(root, disabledPath);
+      const text = await readEntry(root, disabled.path, disabled.linked);
       return { frontmatter: parseFrontmatter(text, id), error: activeError, hash: createHash('sha256').update(text).digest('hex') };
     } catch (error) {
       return { frontmatter: fallbackFrontmatter(id), error: activeError ?? describeFs(error), hash: '' };
@@ -297,17 +323,26 @@ const scanDirectory = async (
   }
 
   const visible = dirents.filter((entry) => !entry.name.startsWith('.') && !IGNORED_DIRS.has(entry.name));
-  if (visible.some((entry) => entry.isSymbolicLink())) root.error ??= '发现符号链接，已跳过；移除链接后才能执行写操作。';
-  const classified = visible.map((entry) => ({ entry, kind: classify(entry) }));
+  const classified: Classified[] = await Promise.all(
+    visible.map(async (entry) => ({ entry, ...(await classify(directory, entry)) })),
+  );
   const active = classified.find((item) => item.kind === 'file' && item.entry.name === 'SKILL.md');
   const disabled = classified.find((item) => item.kind === 'file' && item.entry.name === 'SKILL.md.disabled');
 
   if (active || disabled) {
     const id = path.basename(directory);
-    const activePath = active ? path.join(directory, 'SKILL.md') : null;
-    const disabledPath = disabled ? path.join(directory, 'SKILL.md.disabled') : null;
-    const { frontmatter, error, hash } = await readFrontmatterFor(root.path, id, activePath, disabledPath);
-    entries.push({ id, activePath, disabledPath, frontmatter, error, hash });
+    const activeRef = active ? { path: path.join(directory, active.entry.name), linked: active.linked } : null;
+    const disabledRef = disabled ? { path: path.join(directory, disabled.entry.name), linked: disabled.linked } : null;
+    const { frontmatter, error, hash } = await readFrontmatterFor(root.path, id, activeRef, disabledRef);
+    entries.push({
+      id,
+      activePath: activeRef?.path ?? null,
+      disabledPath: disabledRef?.path ?? null,
+      external: Boolean(activeRef?.linked || disabledRef?.linked),
+      frontmatter,
+      error,
+      hash,
+    });
   }
 
   if (depth === 0) {
@@ -327,11 +362,19 @@ const scanDirectory = async (
     for (const id of ids) {
       const activeItem = flat.find((item) => item.entry.name === `${id}.md`);
       const disabledItem = flat.find((item) => item.entry.name === `${id}.md.disabled`);
-      const activePath = activeItem ? path.join(directory, activeItem.entry.name) : null;
-      const disabledPath = disabledItem ? path.join(directory, disabledItem.entry.name) : null;
-      if (!activePath && !disabledPath) continue;
-      const { frontmatter, error, hash } = await readFrontmatterFor(root.path, id, activePath, disabledPath);
-      entries.push({ id, activePath, disabledPath, frontmatter, error, hash });
+      const activeRef = activeItem ? { path: path.join(directory, activeItem.entry.name), linked: activeItem.linked } : null;
+      const disabledRef = disabledItem ? { path: path.join(directory, disabledItem.entry.name), linked: disabledItem.linked } : null;
+      if (!activeRef && !disabledRef) continue;
+      const { frontmatter, error, hash } = await readFrontmatterFor(root.path, id, activeRef, disabledRef);
+      entries.push({
+        id,
+        activePath: activeRef?.path ?? null,
+        disabledPath: disabledRef?.path ?? null,
+        external: Boolean(activeRef?.linked || disabledRef?.linked),
+        frontmatter,
+        error,
+        hash,
+      });
     }
   }
 
@@ -386,6 +429,7 @@ const buildResponse = (root: RootView, entries: Entry[]): SkillsResponse => {
     const loadable = active.filter((entry) => !shadowed(entry) && !entry.error && entry.frontmatter.valid && !entry.frontmatter.empty);
     const winner = loadable.at(-1) ?? active.at(-1) ?? group[0] ?? null;
     const both = group.some((entry) => entry.activePath && entry.disabledPath);
+    const external = group.some((entry) => entry.external);
     const state: SkillState = both
       ? 'conflict'
       : active.length > 0 && disabled.length > 0
@@ -489,6 +533,7 @@ const buildResponse = (root: RootView, entries: Entry[]): SkillsResponse => {
       name,
       description,
       state,
+      external,
       advertised,
       autoInvokeOff: winner?.frontmatter.autoInvokeOff ?? false,
       activePaths: active.flatMap((entry) => (entry.activePath ? [entry.activePath] : [])),
@@ -623,6 +668,9 @@ export const setSkillEnabled = async (home: string, id: string, enabled: boolean
   assertRootReadable(before);
   const skill = before.skills.find((item) => item.id === id);
   if (!skill) throw new SkillsError('not-found', 404, `没有找到技能 ${id}`);
+  if (skill.external) {
+    throw new SkillsError('read-only', 409, `技能 ${id} 是外部链接条目，由其他目录管理，不能在这里开关。`);
+  }
   if (skill.conflicts.some((conflict) => conflict.kind === 'both')) {
     throw new SkillsError('conflict', 409, `技能 ${id} 有未解决的入口冲突。`, skill.conflicts);
   }
@@ -665,6 +713,9 @@ export const batchSetEnabled = async (
   for (const id of [...enableIds, ...disableIds]) {
     const skill = byId.get(id);
     if (!skill) throw new SkillsError('not-found', 404, `没有找到技能 ${id}`);
+    if (skill.external) {
+      throw new SkillsError('read-only', 409, `技能 ${id} 是外部链接条目，由其他目录管理，不能在这里开关。`);
+    }
     if (skill.conflicts.some((conflict) => conflict.kind === 'both')) {
       throw new SkillsError('conflict', 409, `技能 ${id} 有未解决的入口冲突。`, skill.conflicts);
     }
@@ -701,6 +752,7 @@ export const bulkSetEnabled = async (home: string, enabled: boolean): Promise<Bu
 
   const moves: Move[] = [];
   for (const skill of before.skills) {
+    if (skill.external) continue;
     if (!enabled) {
       for (const activePath of skill.activePaths) {
         moves.push({ id: skill.id, from: activePath, to: `${activePath}.disabled` });
@@ -714,7 +766,9 @@ export const bulkSetEnabled = async (home: string, enabled: boolean): Promise<Bu
   }
   if (moves.length > 0) await applyMoves(before.root.path, moves);
   const after = await scanSkills(home);
-  const ids = Array.from(new Set([...before.skills, ...after.skills].map((skill) => skill.id)));
+  const ids = Array.from(new Set([...before.skills, ...after.skills]
+    .filter((skill) => !skill.external)
+    .map((skill) => skill.id)));
   assertPostcondition(after, enabled ? ids : [], enabled ? [] : ids);
   return { ...after, changed: Array.from(new Set(moves.map((move) => move.id))) };
 };
@@ -730,6 +784,9 @@ export const resolveBoth = async (
     item.activePaths.includes(entryPath) || item.disabledPaths.includes(entryPath),
   );
   if (!skill) throw new SkillsError('not-found', 404, '没有找到这个入口冲突，请重新扫描。');
+  if (skill.external) {
+    throw new SkillsError('read-only', 409, `技能 ${skill.id} 是外部链接条目，由其他目录管理，不能在这里开关。`);
+  }
   let activePath: string | null = null;
   let disabledPath: string | null = null;
   if (skill.activePaths.includes(entryPath)) {

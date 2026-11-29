@@ -162,10 +162,16 @@ var rootView = async (home) => {
     return { path: root, exists: false, error: code === "ENOENT" ? null : describeFs(error) };
   }
 };
-var classify = (entry) => {
-  if (entry.isFile()) return "file";
-  if (entry.isDirectory()) return "dir";
-  return "other";
+var classify = async (directory, entry) => {
+  if (entry.isFile()) return { kind: "file", linked: false };
+  if (entry.isDirectory()) return { kind: "dir", linked: false };
+  if (!entry.isSymbolicLink()) return { kind: "other", linked: false };
+  try {
+    const info = await fs.stat(path.join(directory, entry.name));
+    return { kind: info.isFile() ? "file" : "other", linked: true };
+  } catch {
+    return { kind: "other", linked: true };
+  }
 };
 var assertSafePath = async (root, file, missing = false) => {
   const relative = path.relative(root, file);
@@ -188,7 +194,23 @@ var assertSafePath = async (root, file, missing = false) => {
     if (real !== path.join(canonicalRoot, path.relative(root, cursor))) throw new SkillsError("unsafe-path", 409, "\u5165\u53E3\u76EE\u5F55\u5DF2\u53D8\u5316\u3002");
   }
 };
-var readEntry = async (root, file) => {
+var readLinkedEntry = async (file) => {
+  const link = await fs.lstat(file);
+  if (!link.isSymbolicLink()) throw new SkillsError("conflict", 409, "\u8BFB\u53D6\u671F\u95F4\u5165\u53E3\u5DF2\u53D8\u5316\u3002");
+  const target = await fs.realpath(file);
+  const handle2 = await fs.open(target, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const info = await handle2.stat();
+    if (!info.isFile() || info.size > MAX_SKILL_BYTES) throw new Error("\u5165\u53E3\u4E0D\u662F\u666E\u901A\u6587\u4EF6\u6216\u8D85\u8FC7 2 MB");
+    const text = await handle2.readFile("utf8");
+    if (await fs.realpath(file).catch(() => null) !== target) throw new SkillsError("conflict", 409, "\u8BFB\u53D6\u671F\u95F4\u5165\u53E3\u5DF2\u53D8\u5316\u3002");
+    return text;
+  } finally {
+    await handle2.close();
+  }
+};
+var readEntry = async (root, file, linked) => {
+  if (linked) return readLinkedEntry(file);
   await assertSafePath(root, file);
   const handle2 = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
@@ -202,19 +224,19 @@ var readEntry = async (root, file) => {
     await handle2.close();
   }
 };
-var readFrontmatterFor = async (root, id, activePath, disabledPath) => {
+var readFrontmatterFor = async (root, id, active, disabled) => {
   let activeError = null;
-  if (activePath) {
+  if (active) {
     try {
-      const text = await readEntry(root, activePath);
+      const text = await readEntry(root, active.path, active.linked);
       return { frontmatter: parseFrontmatter(text, id), error: null, hash: createHash("sha256").update(text).digest("hex") };
     } catch (error) {
       activeError = describeFs(error);
     }
   }
-  if (disabledPath) {
+  if (disabled) {
     try {
-      const text = await readEntry(root, disabledPath);
+      const text = await readEntry(root, disabled.path, disabled.linked);
       return { frontmatter: parseFrontmatter(text, id), error: activeError, hash: createHash("sha256").update(text).digest("hex") };
     } catch (error) {
       return { frontmatter: fallbackFrontmatter(id), error: activeError ?? describeFs(error), hash: "" };
@@ -232,16 +254,25 @@ var scanDirectory = async (root, directory, depth, entries, visited) => {
     return;
   }
   const visible = dirents.filter((entry) => !entry.name.startsWith(".") && !IGNORED_DIRS.has(entry.name));
-  if (visible.some((entry) => entry.isSymbolicLink())) root.error ??= "\u53D1\u73B0\u7B26\u53F7\u94FE\u63A5\uFF0C\u5DF2\u8DF3\u8FC7\uFF1B\u79FB\u9664\u94FE\u63A5\u540E\u624D\u80FD\u6267\u884C\u5199\u64CD\u4F5C\u3002";
-  const classified = visible.map((entry) => ({ entry, kind: classify(entry) }));
+  const classified = await Promise.all(
+    visible.map(async (entry) => ({ entry, ...await classify(directory, entry) }))
+  );
   const active = classified.find((item) => item.kind === "file" && item.entry.name === "SKILL.md");
   const disabled = classified.find((item) => item.kind === "file" && item.entry.name === "SKILL.md.disabled");
   if (active || disabled) {
     const id = path.basename(directory);
-    const activePath = active ? path.join(directory, "SKILL.md") : null;
-    const disabledPath = disabled ? path.join(directory, "SKILL.md.disabled") : null;
-    const { frontmatter, error, hash } = await readFrontmatterFor(root.path, id, activePath, disabledPath);
-    entries.push({ id, activePath, disabledPath, frontmatter, error, hash });
+    const activeRef = active ? { path: path.join(directory, active.entry.name), linked: active.linked } : null;
+    const disabledRef = disabled ? { path: path.join(directory, disabled.entry.name), linked: disabled.linked } : null;
+    const { frontmatter, error, hash } = await readFrontmatterFor(root.path, id, activeRef, disabledRef);
+    entries.push({
+      id,
+      activePath: activeRef?.path ?? null,
+      disabledPath: disabledRef?.path ?? null,
+      external: Boolean(activeRef?.linked || disabledRef?.linked),
+      frontmatter,
+      error,
+      hash
+    });
   }
   if (depth === 0) {
     const flat = classified.filter(
@@ -254,11 +285,19 @@ var scanDirectory = async (root, directory, depth, entries, visited) => {
     for (const id of ids) {
       const activeItem = flat.find((item) => item.entry.name === `${id}.md`);
       const disabledItem = flat.find((item) => item.entry.name === `${id}.md.disabled`);
-      const activePath = activeItem ? path.join(directory, activeItem.entry.name) : null;
-      const disabledPath = disabledItem ? path.join(directory, disabledItem.entry.name) : null;
-      if (!activePath && !disabledPath) continue;
-      const { frontmatter, error, hash } = await readFrontmatterFor(root.path, id, activePath, disabledPath);
-      entries.push({ id, activePath, disabledPath, frontmatter, error, hash });
+      const activeRef = activeItem ? { path: path.join(directory, activeItem.entry.name), linked: activeItem.linked } : null;
+      const disabledRef = disabledItem ? { path: path.join(directory, disabledItem.entry.name), linked: disabledItem.linked } : null;
+      if (!activeRef && !disabledRef) continue;
+      const { frontmatter, error, hash } = await readFrontmatterFor(root.path, id, activeRef, disabledRef);
+      entries.push({
+        id,
+        activePath: activeRef?.path ?? null,
+        disabledPath: disabledRef?.path ?? null,
+        external: Boolean(activeRef?.linked || disabledRef?.linked),
+        frontmatter,
+        error,
+        hash
+      });
     }
   }
   if (depth >= MAX_DEPTH) {
@@ -304,6 +343,7 @@ var buildResponse = (root, entries) => {
     const loadable = active.filter((entry) => !shadowed(entry) && !entry.error && entry.frontmatter.valid && !entry.frontmatter.empty);
     const winner = loadable.at(-1) ?? active.at(-1) ?? group[0] ?? null;
     const both = group.some((entry) => entry.activePath && entry.disabledPath);
+    const external = group.some((entry) => entry.external);
     const state = both ? "conflict" : active.length > 0 && disabled.length > 0 ? "mixed" : active.length > 0 ? "enabled" : "disabled";
     const conflicts2 = [];
     const seen = /* @__PURE__ */ new Set();
@@ -390,6 +430,7 @@ var buildResponse = (root, entries) => {
       name,
       description,
       state,
+      external,
       advertised,
       autoInvokeOff: winner?.frontmatter.autoInvokeOff ?? false,
       activePaths: active.flatMap((entry) => entry.activePath ? [entry.activePath] : []),
@@ -520,6 +561,9 @@ var setSkillEnabled = async (home, id, enabled) => {
   assertRootReadable(before);
   const skill = before.skills.find((item) => item.id === id);
   if (!skill) throw new SkillsError("not-found", 404, `\u6CA1\u6709\u627E\u5230\u6280\u80FD ${id}`);
+  if (skill.external) {
+    throw new SkillsError("read-only", 409, `\u6280\u80FD ${id} \u662F\u5916\u90E8\u94FE\u63A5\u6761\u76EE\uFF0C\u7531\u5176\u4ED6\u76EE\u5F55\u7BA1\u7406\uFF0C\u4E0D\u80FD\u5728\u8FD9\u91CC\u5F00\u5173\u3002`);
+  }
   if (skill.conflicts.some((conflict) => conflict.kind === "both")) {
     throw new SkillsError("conflict", 409, `\u6280\u80FD ${id} \u6709\u672A\u89E3\u51B3\u7684\u5165\u53E3\u51B2\u7A81\u3002`, skill.conflicts);
   }
@@ -556,6 +600,9 @@ var batchSetEnabled = async (home, enable, disable) => {
   for (const id of [...enableIds, ...disableIds]) {
     const skill = byId.get(id);
     if (!skill) throw new SkillsError("not-found", 404, `\u6CA1\u6709\u627E\u5230\u6280\u80FD ${id}`);
+    if (skill.external) {
+      throw new SkillsError("read-only", 409, `\u6280\u80FD ${id} \u662F\u5916\u90E8\u94FE\u63A5\u6761\u76EE\uFF0C\u7531\u5176\u4ED6\u76EE\u5F55\u7BA1\u7406\uFF0C\u4E0D\u80FD\u5728\u8FD9\u91CC\u5F00\u5173\u3002`);
+    }
     if (skill.conflicts.some((conflict) => conflict.kind === "both")) {
       throw new SkillsError("conflict", 409, `\u6280\u80FD ${id} \u6709\u672A\u89E3\u51B3\u7684\u5165\u53E3\u51B2\u7A81\u3002`, skill.conflicts);
     }
@@ -590,6 +637,7 @@ var bulkSetEnabled = async (home, enabled) => {
   }
   const moves = [];
   for (const skill of before.skills) {
+    if (skill.external) continue;
     if (!enabled) {
       for (const activePath of skill.activePaths) {
         moves.push({ id: skill.id, from: activePath, to: `${activePath}.disabled` });
@@ -603,7 +651,7 @@ var bulkSetEnabled = async (home, enabled) => {
   }
   if (moves.length > 0) await applyMoves(before.root.path, moves);
   const after = await scanSkills(home);
-  const ids = Array.from(new Set([...before.skills, ...after.skills].map((skill) => skill.id)));
+  const ids = Array.from(new Set([...before.skills, ...after.skills].filter((skill) => !skill.external).map((skill) => skill.id)));
   assertPostcondition(after, enabled ? ids : [], enabled ? [] : ids);
   return { ...after, changed: Array.from(new Set(moves.map((move) => move.id))) };
 };
@@ -614,6 +662,9 @@ var resolveBoth = async (home, entryPath, keep) => {
     (item) => item.activePaths.includes(entryPath) || item.disabledPaths.includes(entryPath)
   );
   if (!skill) throw new SkillsError("not-found", 404, "\u6CA1\u6709\u627E\u5230\u8FD9\u4E2A\u5165\u53E3\u51B2\u7A81\uFF0C\u8BF7\u91CD\u65B0\u626B\u63CF\u3002");
+  if (skill.external) {
+    throw new SkillsError("read-only", 409, `\u6280\u80FD ${skill.id} \u662F\u5916\u90E8\u94FE\u63A5\u6761\u76EE\uFF0C\u7531\u5176\u4ED6\u76EE\u5F55\u7BA1\u7406\uFF0C\u4E0D\u80FD\u5728\u8FD9\u91CC\u5F00\u5173\u3002`);
+  }
   let activePath = null;
   let disabledPath = null;
   if (skill.activePaths.includes(entryPath)) {
