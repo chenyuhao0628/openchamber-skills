@@ -13,6 +13,7 @@ English | [简体中文](#简体中文)
 - Conflict detection for duplicate entries, unreadable files and malformed frontmatter, surfaced with a sidebar badge.
 - Optional Chinese translation of names and descriptions using the host's small model with segmented view tabs and live batch progress; cached with `0600` permissions.
 - Local service on `127.0.0.1` with Bearer-token checks; only manages `~/.config/opencode/skills`.
+- This extension does not cover MCP skills (skills served by MCP servers). It only manages filesystem skills under `~/.config/opencode/skills`.
 - Editable groups with member search filter, step-order adjustments (`↑` / `↓`), and local persistence for batch toggling; disabling the extension does not re-enable skills.
 - Group tabs on wide panels, and a host-native group dropdown below 380px so every group stays visible in a narrow sidebar.
 - Fresh installs start with no groups. Create, rename or delete your own, or import six example groups on demand; existing names and IDs are never overwritten. Configuration is stored at `~/.config/openchamber/skills-manager/groups.json` with `0600` permissions.
@@ -70,7 +71,7 @@ Release-clone validation: `npm ci`, `npm run typecheck`, `npm test` (build plus 
 
 ## 简体中文
 
-当前版本 **0.5.2**，核对日期 **2026-11-29**。面板文案跟随宿主语言在简体中文和英文间切换。只管理 OpenCode 全局技能目录 `~/.config/opencode/skills`：按入口文档启停、状态筛选与估算 Token 排序、中文翻译与单技能重译、按可编辑的联动分组批量开关（支持成员步骤顺序微调），并检查入口冲突。不改写技能正文，不新增技能，不碰其他 agent 的技能目录。
+当前版本 **0.5.2**，核对日期 **2026-11-29**。面板文案跟随宿主语言在简体中文和英文间切换。只管理 OpenCode 全局技能目录 `~/.config/opencode/skills`：按入口文档启停、状态筛选与估算 Token 排序、中文翻译与单技能重译、按可编辑的联动分组批量开关（支持成员步骤顺序微调），并检查入口冲突。不改写技能正文，不新增技能，不碰其他 agent 的技能目录。本扩展不覆盖 MCP 技能（由 MCP 服务器提供的技能）。
 
 ## 安装
 
@@ -186,7 +187,7 @@ OpenCode 的扫描器只认名为 `SKILL.md` 的文件和源根目录的 `*.md`�
 | `~/.claude/skills`、`~/.agents/skills` | 否，不扫描、不写入；仅当技能目录里的入口文件是指向它们的链接时，读取该链接目标的 frontmatter 用于只读展示 |
 | 项目 `.opencode/skills` | 否 |
 | `opencode.json` 里的自定义 `skills` 路径 | 否 |
-| 内置技能、远程 catalog、MCP 工具 | 否 |
+| 内置技能、远程 catalog、MCP 工具、MCP 技能 | 否 |
 
 两个内置技能 `opencode`、`report` 不是文件入口，不能用本扩展的改名开关关闭。
 
