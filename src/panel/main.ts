@@ -369,6 +369,8 @@ let queryRaw = '';
 let stateFilter: SkillStateFilter = 'all';
 let sortMode: SkillSortMode = 'default';
 const expandedSkills = new Set<string>();
+let skillMenus: Array<{ dispose(): void }> = [];
+let stopTranslationRequested = false;
 let lastBadgeCount: number | null | undefined;
 let initialized = false;
 
@@ -404,6 +406,11 @@ const translateMissingBtn = mountButton(translateMissingSlot, {
   variant: 'outline',
   size: 'sm',
   onClick: () => {
+    if (translating) {
+      stopTranslationRequested = true;
+      renderTranslationControls();
+      return;
+    }
     translationPreferenceSet = true;
     displayMode = 'translated';
     render();
@@ -416,6 +423,7 @@ const searchField = mountSearchField(searchSlot, {
   placeholder: t('搜索名称、描述或 ID（按 / 聚焦）'),
   onChange: (value) => {
     queryRaw = value;
+    searchField.update({ value });
     renderList();
   },
 });
@@ -642,7 +650,9 @@ const renderNotice = (): void => {
   if (pendingOnlyGroup) {
     const group = pendingOnlyGroup;
     const memberIds = new Set(group.skillIds);
-    const others = data ? data.skills.filter((skill) => !memberIds.has(skill.id)).length : 0;
+    const others = data
+      ? data.skills.filter((skill) => !memberIds.has(skill.id) && !skill.external && skill.activePaths.length > 0).length
+      : 0;
     const node = el('div', 'sk-notice', t('仅启用「{name}」：将关闭其他 {count} 个技能。', { name: group.name, count: others }));
     node.dataset.tone = 'warning';
     node.setAttribute('role', 'status');
@@ -660,7 +670,7 @@ const renderNotice = (): void => {
   }
   if (pendingBulk !== null) {
     const count = data
-      ? data.skills.filter((skill) => (pendingBulk ? skill.disabledPaths.length : skill.activePaths.length) > 0).length
+      ? data.skills.filter((skill) => !skill.external && (pendingBulk ? skill.disabledPaths.length : skill.activePaths.length) > 0).length
       : 0;
     const node = el('div', 'sk-notice', pendingBulk ? t('将启用 {count} 个技能。', { count }) : t('将关闭 {count} 个技能。', { count }));
     node.dataset.tone = 'warning';
@@ -759,10 +769,12 @@ const renderTranslationControls = (): void => {
   const total = data?.skills.length ?? 0;
   const translated = translatedCount();
   const untranslated = Math.max(0, total - translated);
-  translateMissingSlot.hidden = untranslated === 0 || translating || !data;
+  translateMissingSlot.hidden = !data || (!translating && untranslated === 0);
   translateMissingBtn.update({
-    label: translated > 0 ? t('补充翻译') : t('翻译未译项'),
-    disabled: translating || Boolean(busy) || !data,
+    label: translating
+      ? (stopTranslationRequested ? t('正在停止…') : t('停止翻译'))
+      : (translated > 0 ? t('补充翻译') : t('翻译未译项')),
+    disabled: translating ? stopTranslationRequested : (Boolean(busy) || !data),
   });
   if (translating) {
     const pct = translationProgress.total > 0
@@ -1364,13 +1376,17 @@ const runGroup = async (group: SkillGroup, enabled: boolean): Promise<void> => {
   notice = null;
   render();
   try {
-    data = parseResponse(await request('POST', '/skills/batch', {
+    const response = await request('POST', '/skills/batch', {
       enable: enabled ? ids : [],
       disable: enabled ? [] : ids,
-    }));
+    });
+    const changedCount = Array.isArray((response as { changed?: unknown }).changed)
+      ? (response as { changed: unknown[] }).changed.length
+      : ids.length;
+    data = parseResponse(response);
     const base = enabled
-      ? t('已启用「{name}」的 {count} 个技能。', { name: group.name, count: ids.length })
-      : t('已关闭「{name}」的 {count} 个技能。', { name: group.name, count: ids.length });
+      ? t('已启用「{name}」的 {count} 个技能。', { name: group.name, count: changedCount })
+      : t('已关闭「{name}」的 {count} 个技能。', { name: group.name, count: changedCount });
     notice = {
       text: skipped > 0 ? `${base} ${t('已跳过 {count} 个外部链接技能。', { count: skipped })}` : base,
       tone: 'success',
@@ -1418,14 +1434,33 @@ const applyOnlyGroup = async (): Promise<void> => {
     return;
   }
   const memberIds = new Set(group.skillIds);
-  const disable = data.skills.filter((skill) => !memberIds.has(skill.id) && !skill.external).map((skill) => skill.id);
+  const outsideActive = data.skills.filter(
+    (skill) => !memberIds.has(skill.id) && !skill.external && skill.activePaths.length > 0,
+  );
+  const outsideConflicts = outsideActive.filter((skill) => skill.conflicts.some((conflict) => conflict.kind === 'both'));
+  if (outsideConflicts.length > 0) {
+    notice = {
+      text: t('以下组外技能存在未解决冲突，请先处理后再仅启用本组：{names}', {
+        names: outsideConflicts.map((skill) => skill.id).join(', '),
+      }),
+      tone: 'error',
+    };
+    render();
+    return;
+  }
+  const disable = outsideActive.map((skill) => skill.id);
   const skipped = data.skills.filter((skill) => skill.external).length;
   busy = `group-only:${group.id}`;
   notice = null;
   render();
   try {
-    data = parseResponse(await request('POST', '/skills/batch', { enable, disable }));
-    const base = t('已仅启用「{name}」，关闭其他 {count} 个技能。', { name: group.name, count: disable.length });
+    const response = await request('POST', '/skills/batch', { enable, disable });
+    const changedIds = Array.isArray((response as { changed?: unknown }).changed)
+      ? new Set((response as { changed: unknown[] }).changed.filter((id): id is string => typeof id === 'string'))
+      : null;
+    const disabledCount = changedIds ? disable.filter((id) => changedIds.has(id)).length : disable.length;
+    data = parseResponse(response);
+    const base = t('已仅启用「{name}」，关闭其他 {count} 个技能。', { name: group.name, count: disabledCount });
     notice = {
       text: skipped > 0 ? `${base} ${t('已跳过 {count} 个外部链接技能。', { count: skipped })}` : base,
       tone: 'success',
@@ -1455,7 +1490,7 @@ const copyText = async (value: string, message: string): Promise<void> => {
 const appendSkillMenu = (container: HTMLElement, skill: SkillView): void => {
   const menuSlot = el('span', 'sk-menu-slot');
   const entryPath = skill.activePaths[0] ?? skill.disabledPaths[0] ?? null;
-  mountMenu(menuSlot, {
+  const menu = mountMenu(menuSlot, {
     label: '⋯',
     variant: 'ghost',
     size: 'sm',
@@ -1475,6 +1510,7 @@ const appendSkillMenu = (container: HTMLElement, skill: SkillView): void => {
       }
     },
   });
+  skillMenus.push(menu);
   const trigger = menuSlot.querySelector<HTMLButtonElement>('.oc-sdk-btn');
   if (trigger) {
     trigger.setAttribute('aria-label', `${t('更多操作')} ${skill.name}`);
@@ -1609,6 +1645,8 @@ const resetFilters = (): void => {
 };
 
 const renderList = (): void => {
+  for (const menu of skillMenus) menu.dispose();
+  skillMenus = [];
   listRoot.replaceChildren();
   if (!data) return;
   const group = selectedGroup ? groups.find((item) => item.id === selectedGroup) : null;
@@ -1772,9 +1810,7 @@ const applyLateTranslation = async (late: LateGenerateResult): Promise<void> => 
     translationPreferenceSet = true;
   }
   if (!translating) {
-    notice = translationError
-      ? { text: t('翻译已补全，但缓存保存失败：{error}', { error: translationError }), tone: 'warning' }
-      : { text: t('上次未完成的翻译已补全。'), tone: 'success' };
+    notice = { text: t('上次未完成的翻译已补全。'), tone: 'success' };
   }
   render();
 };
@@ -1788,6 +1824,7 @@ const translateMissing = async (): Promise<void> => {
     return;
   }
   translating = true;
+  stopTranslationRequested = false;
   translationError = null;
   translationProgress = { done: 0, total: pending.length };
   notice = null;
@@ -1795,12 +1832,21 @@ const translateMissing = async (): Promise<void> => {
   let done = 0;
   let failed = 0;
   let aborted = false;
+  let stopped = false;
   try {
     const batches = translationBatches(pending.map((skill) => ({ ...skill, hash: skill.contentHash, requestToken: '0'.repeat(36) })));
     for (const batch of batches) {
+      if (stopTranslationRequested) {
+        stopped = true;
+        break;
+      }
       let remaining = batch;
       const requested = JSON.parse(await prepareTranslation(batch)) as TranslationInput[];
       for (let attempt = 0; attempt < 2 && remaining.length > 0; attempt += 1) {
+        if (stopTranslationRequested) {
+          stopped = true;
+          break;
+        }
         const prompt = buildTranslationPrompt(requested.filter((item) => remaining.some((skill) => skill.id === item.id)));
         const generated = await host.generate({
           prompt,
@@ -1809,6 +1855,11 @@ const translateMissing = async (): Promise<void> => {
         });
         const accepted = new Set(await saveTranslations(prompt, generated.text));
         remaining = remaining.filter((skill) => !accepted.has(skill.id));
+      }
+      if (stopped) {
+        done += batch.length - remaining.length;
+        translationProgress = { done, total: pending.length };
+        break;
       }
       failed += remaining.length;
       done += batch.length - remaining.length;
@@ -1821,9 +1872,10 @@ const translateMissing = async (): Promise<void> => {
     notice = { text: translationError, tone: 'error' };
   } finally {
     translating = false;
+    stopTranslationRequested = false;
     if (!aborted) {
-      if (translationError) {
-        notice = { text: t('翻译完成，但缓存保存失败：{error}', { error: translationError }), tone: 'warning' };
+      if (stopped) {
+        notice = { text: t('已停止翻译，已完成 {done} 个技能。', { done }), tone: 'info' };
       } else if (failed > 0) {
         notice = { text: t('已翻译 {done} 个技能，{failed} 个失败；可再点“翻译”重试。', { done, failed }), tone: 'warning' };
       } else {
@@ -1854,13 +1906,9 @@ const translateSingle = async (skill: SkillView): Promise<void> => {
     } else {
       displayMode = 'translated';
       translationPreferenceSet = true;
-      if (translationError) {
-        notice = { text: t('翻译完成，但缓存保存失败：{error}', { error: translationError }), tone: 'warning' };
-      } else {
-        const message = t('已更新「{name}」的中文译文。', { name: skill.name });
-        notice = { text: message, tone: 'success' };
-        void host.toast({ kind: 'success', message }).catch(() => undefined);
-      }
+      const message = t('已更新「{name}」的中文译文。', { name: skill.name });
+      notice = { text: message, tone: 'success' };
+      void host.toast({ kind: 'success', message }).catch(() => undefined);
     }
   } catch (error) {
     translationError = describeError(error);
@@ -2057,7 +2105,7 @@ host.onReady((context) => {
   applyDocumentLanguage(i18n);
   document.title = t('技能开关');
   if (initialized) {
-    if (!changed) { render(); return; }
+    if (!changed) return;
     notice = null;
     groupEditorError = null;
     localize();

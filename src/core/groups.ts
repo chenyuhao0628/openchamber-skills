@@ -55,9 +55,17 @@ export const writeGroups = async (home: string, value: unknown): Promise<GroupsF
   const file = groupsFile(home);
   try {
     const before = await readSnapshot(file);
-    const current = await readGroups(home);
+    let currentRevision = 'missing';
+    if (before !== null) {
+      try {
+        normalizeGroupsFile(JSON.parse(before));
+        currentRevision = revisionOf(before);
+      } catch {
+        throw new GroupError('invalid-groups', 500, '分组配置文件损坏；原文件未修改（~/.config/openchamber/skills-manager/groups.json）。');
+      }
+    }
     const expected = (value as GroupsFile).revision ?? 'missing';
-    if (expected !== current.revision || revisionOf(before) !== current.revision) {
+    if (expected !== currentRevision) {
       throw new StoreConflict('分组配置已变化，请重新读取；原文件未覆盖。');
     }
     await replaceSnapshot(file, before, normalized);

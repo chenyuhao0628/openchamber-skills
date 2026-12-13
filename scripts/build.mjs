@@ -23,7 +23,6 @@ const service = {
   format: 'esm',
   platform: 'node',
   target: 'node22',
-  packages: 'external',
 };
 
 if (process.argv.includes('--watch')) {

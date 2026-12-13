@@ -89,3 +89,34 @@ test('legacy caches remain readable but malformed entries are not silently disca
   await assert.rejects(readTranslations(f.home), { code: 'invalid-cache' });
   assert.equal(await fs.readFile(f.file, 'utf8'), broken);
 });
+
+test('translation cache prunes deleted orphan requests and entries instead of locking up at 300', async (t) => {
+  const f = await fixture();
+  t.after(() => fs.rm(f.home, { recursive: true, force: true }));
+  await fs.mkdir(path.dirname(f.file), { recursive: true });
+  const entries: Record<string, { hash: string; nameZh: string; descriptionZh: string; updatedAt: number }> = {};
+  const requests: Record<string, { hash: string; token: string }> = {};
+  for (let i = 0; i < 300; i += 1) {
+    entries[`orphan-${i}`] = { hash: `h-${i}`, nameZh: `旧项${i}`, descriptionZh: '已删除', updatedAt: i + 1 };
+    requests[`orphan-${i}`] = { hash: `h-${i}`, token: `tok-${i}` };
+  }
+  await fs.writeFile(f.file, JSON.stringify({ version: 1, locale: 'zh-CN', entries, requests }));
+  const begun = await beginTranslations(f.home, [{ id: 'alpha', hash: f.items[0].hash }]);
+  assert.ok(begun.requests?.alpha?.token);
+  assert.equal(begun.requests?.['orphan-0'], undefined);
+  const saved = await writeTranslations(f.home, {
+    version: 1,
+    locale: 'zh-CN',
+    entries: {
+      alpha: {
+        hash: f.items[0].hash,
+        requestToken: begun.requests!.alpha.token,
+        nameZh: '新译文',
+        descriptionZh: '描述',
+        updatedAt: Date.now(),
+      },
+    },
+  });
+  assert.equal(saved.entries.alpha?.nameZh, '新译文');
+  assert.ok(Object.keys(saved.entries).length <= 300);
+});

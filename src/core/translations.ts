@@ -86,6 +86,28 @@ const updateCache = async (home: string, update: (cache: TranslationCache) => Pr
   }
 };
 
+const pruneStaleCache = (cache: TranslationCache, liveIds: Set<string>, protectedIds: Set<string>): void => {
+  if (cache.requests) {
+    for (const id of Object.keys(cache.requests)) {
+      if (!liveIds.has(id) && !protectedIds.has(id)) delete cache.requests[id];
+    }
+  }
+  if (Object.keys(cache.entries).length > MAX_ENTRIES) {
+    for (const id of Object.keys(cache.entries)) {
+      if (!liveIds.has(id) && !protectedIds.has(id)) delete cache.entries[id];
+    }
+  }
+  if (Object.keys(cache.entries).length > MAX_ENTRIES) {
+    const evictable = Object.entries(cache.entries)
+      .filter(([id]) => !protectedIds.has(id))
+      .sort((a, b) => a[1].updatedAt - b[1].updatedAt);
+    while (Object.keys(cache.entries).length > MAX_ENTRIES && evictable.length > 0) {
+      const [victim] = evictable.shift()!;
+      delete cache.entries[victim];
+    }
+  }
+};
+
 export const beginTranslations = async (home: string, items: unknown): Promise<TranslationCache> => {
   if (!Array.isArray(items) || !items.length || items.length > MAX_ENTRIES || items.some((item) =>
     !object(item) || typeof item.id !== 'string' || !validId(item.id) || typeof item.hash !== 'string')) {
@@ -94,11 +116,14 @@ export const beginTranslations = async (home: string, items: unknown): Promise<T
   return updateCache(home, async (cache) => {
     const scan = await scanSkills(home);
     if (scan.root.error) throw new TranslationError('read-error', 409, scan.root.error);
+    const liveIds = new Set(scan.skills.map((skill) => skill.id));
+    const requestedIds = new Set((items as { id: string }[]).map((item) => item.id));
     for (const item of items as { id: string; hash: string }[]) {
       const skill = scan.skills.find((skill) => skill.id === item.id);
       if (!skill || !item.hash || skill.contentHash !== item.hash) throw new TranslationError('conflict', 409, '技能来源已变化，请重新扫描。');
       cache.requests![item.id] = { hash: item.hash, token: randomUUID() };
     }
+    pruneStaleCache(cache, liveIds, requestedIds);
   });
 };
 
@@ -120,6 +145,8 @@ export const writeTranslations = async (home: string, value: unknown): Promise<T
   return updateCache(home, async (cache) => {
     const scan = await scanSkills(home);
     if (scan.root.error) throw new TranslationError('read-error', 409, scan.root.error);
+    const liveIds = new Set(scan.skills.map((skill) => skill.id));
+    const incomingIds = new Set(Object.keys(entries));
     for (const [id, entry] of Object.entries(entries)) {
       const current = cache.requests?.[id];
       if (!current || current.token !== entry.requestToken || current.hash !== entry.hash ||
@@ -127,5 +154,6 @@ export const writeTranslations = async (home: string, value: unknown): Promise<T
         cache.entries[id]?.requestToken === entry.requestToken) continue;
       cache.entries[id] = { ...entry, updatedAt: Date.now() };
     }
+    pruneStaleCache(cache, liveIds, incomingIds);
   });
 };

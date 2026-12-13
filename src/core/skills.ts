@@ -89,7 +89,7 @@ const parseBoolean = (value: string): boolean | undefined => {
 const unquote = (value: string): string => {
   const text = value.trim();
   if (text.length >= 2 && text.startsWith('"') && text.endsWith('"')) {
-    return text.slice(1, -1).replace(/\\"/g, '"').replace(/\\n/g, '\n').replace(/\\\\/g, '\\');
+    return text.slice(1, -1).replace(/\\(["n\\])/g, (_, ch: string) => (ch === 'n' ? '\n' : ch));
   }
   if (text.length >= 2 && text.startsWith("'") && text.endsWith("'")) {
     return text.slice(1, -1).replace(/''/g, "'");

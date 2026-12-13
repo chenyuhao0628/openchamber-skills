@@ -15,6 +15,13 @@ test('translation response accepts fenced JSON and rejects malformed items', () 
   assert.deepEqual(parsed, [{ id: 'alpha', nameZh: '阿尔法', descriptionZh: '中文说明' }]);
   assert.deepEqual(parseTranslationResponse('not json'), []);
   assert.deepEqual(parseTranslationResponse('{"items":[]}'), []);
+  assert.deepEqual(
+    parseTranslationResponse('[{"id":"a","nameZh":"甲","descriptionZh":"一"},{"id":"b","nameZh":"乙","descriptionZh":"二"}]'),
+    [
+      { id: 'a', nameZh: '甲', descriptionZh: '一' },
+      { id: 'b', nameZh: '乙', descriptionZh: '二' },
+    ],
+  );
   assert.deepEqual(parseTranslationResponse(JSON.stringify({ items: [{ id: 'x'.repeat(129), nameZh: '不截断 ID', descriptionZh: '' }] })), []);
 });
 

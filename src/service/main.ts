@@ -1,5 +1,6 @@
 import http from 'node:http';
 import os from 'node:os';
+import { timingSafeEqual } from 'node:crypto';
 import {
   SkillsError,
   batchSetEnabled,
@@ -88,11 +89,24 @@ const stringArrayField = (body: Record<string, unknown>, key: string): string[] 
   return value as string[];
 };
 
+const tokenMatches = (header: string | undefined): boolean => {
+  const expected = `Bearer ${token}`;
+  if (typeof header !== 'string') return false;
+  const a = Buffer.from(header);
+  const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
+};
+
 const handle = async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
-  if (req.headers.authorization !== `Bearer ${token}`) {
+  if (!tokenMatches(req.headers.authorization)) {
     throw new SkillsError('unauthorized', 401, 'unauthorized');
   }
-  const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+  let url: URL;
+  try {
+    url = new URL(req.url ?? '/', 'http://127.0.0.1');
+  } catch {
+    throw new SkillsError('invalid-request', 400, '请求地址格式不正确');
+  }
   if (url.pathname === '/health' && req.method === 'GET') {
     json(res, 200, { ok: true });
     return;

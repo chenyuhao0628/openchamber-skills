@@ -69,17 +69,34 @@ export const collectTranslationEntries = (prompt: string, text: string, skills: 
 };
 
 export const parseTranslationResponse = (text: string): TranslationResult[] => {
-  let raw = text.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
-  const start = raw.indexOf('{');
-  const end = raw.lastIndexOf('}');
-  if (start < 0 || end <= start) return [];
-  raw = raw.slice(start, end + 1);
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw) as unknown;
-  } catch {
-    return [];
+  const stripped = text.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+  const candidates: string[] = [stripped];
+  const objStart = stripped.indexOf('{');
+  const objEnd = stripped.lastIndexOf('}');
+  const arrStart = stripped.indexOf('[');
+  const arrEnd = stripped.lastIndexOf(']');
+  if (arrStart >= 0 && arrEnd > arrStart && (objStart < 0 || arrStart < objStart)) {
+    candidates.push(stripped.slice(arrStart, arrEnd + 1));
   }
+  if (objStart >= 0 && objEnd > objStart) {
+    candidates.push(stripped.slice(objStart, objEnd + 1));
+  }
+  if (arrStart >= 0 && arrEnd > arrStart && objStart >= 0 && arrStart > objStart) {
+    candidates.push(stripped.slice(arrStart, arrEnd + 1));
+  }
+  let parsed: unknown;
+  let ok = false;
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    try {
+      parsed = JSON.parse(candidate) as unknown;
+      ok = true;
+      break;
+    } catch {
+      // try next slice candidate
+    }
+  }
+  if (!ok) return [];
   const record = parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
   const items = Array.isArray(parsed) ? parsed : Array.isArray(record?.items) ? record.items : [];
   const results: TranslationResult[] = [];

@@ -1,6 +1,7 @@
 // src/service/main.ts
 import http from "node:http";
 import os from "node:os";
+import { timingSafeEqual } from "node:crypto";
 
 // src/core/skills.ts
 import fs from "node:fs/promises";
@@ -50,7 +51,7 @@ var parseBoolean = (value) => {
 var unquote = (value) => {
   const text = value.trim();
   if (text.length >= 2 && text.startsWith('"') && text.endsWith('"')) {
-    return text.slice(1, -1).replace(/\\"/g, '"').replace(/\\n/g, "\n").replace(/\\\\/g, "\\");
+    return text.slice(1, -1).replace(/\\(["n\\])/g, (_, ch) => ch === "n" ? "\n" : ch);
   }
   if (text.length >= 2 && text.startsWith("'") && text.endsWith("'")) {
     return text.slice(1, -1).replace(/''/g, "'");
@@ -806,6 +807,25 @@ var updateCache = async (home, update) => {
     throw new TranslationError("write-error", 500, "\u4FDD\u5B58\u7FFB\u8BD1\u7F13\u5B58\u5931\u8D25\uFF0C\u8BF7\u68C0\u67E5\u76EE\u5F55\u6743\u9650\u3002");
   }
 };
+var pruneStaleCache = (cache, liveIds, protectedIds) => {
+  if (cache.requests) {
+    for (const id of Object.keys(cache.requests)) {
+      if (!liveIds.has(id) && !protectedIds.has(id)) delete cache.requests[id];
+    }
+  }
+  if (Object.keys(cache.entries).length > MAX_ENTRIES) {
+    for (const id of Object.keys(cache.entries)) {
+      if (!liveIds.has(id) && !protectedIds.has(id)) delete cache.entries[id];
+    }
+  }
+  if (Object.keys(cache.entries).length > MAX_ENTRIES) {
+    const evictable = Object.entries(cache.entries).filter(([id]) => !protectedIds.has(id)).sort((a, b) => a[1].updatedAt - b[1].updatedAt);
+    while (Object.keys(cache.entries).length > MAX_ENTRIES && evictable.length > 0) {
+      const [victim] = evictable.shift();
+      delete cache.entries[victim];
+    }
+  }
+};
 var beginTranslations = async (home, items) => {
   if (!Array.isArray(items) || !items.length || items.length > MAX_ENTRIES || items.some((item) => !object(item) || typeof item.id !== "string" || !validId(item.id) || typeof item.hash !== "string")) {
     throw new TranslationError("invalid-request", 400, "\u7FFB\u8BD1\u8BF7\u6C42\u683C\u5F0F\u4E0D\u6B63\u786E\u3002");
@@ -813,11 +833,14 @@ var beginTranslations = async (home, items) => {
   return updateCache(home, async (cache) => {
     const scan = await scanSkills(home);
     if (scan.root.error) throw new TranslationError("read-error", 409, scan.root.error);
+    const liveIds = new Set(scan.skills.map((skill) => skill.id));
+    const requestedIds = new Set(items.map((item) => item.id));
     for (const item of items) {
       const skill = scan.skills.find((skill2) => skill2.id === item.id);
       if (!skill || !item.hash || skill.contentHash !== item.hash) throw new TranslationError("conflict", 409, "\u6280\u80FD\u6765\u6E90\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u626B\u63CF\u3002");
       cache.requests[item.id] = { hash: item.hash, token: randomUUID3() };
     }
+    pruneStaleCache(cache, liveIds, requestedIds);
   });
 };
 var writeTranslations = async (home, value) => {
@@ -838,11 +861,14 @@ var writeTranslations = async (home, value) => {
   return updateCache(home, async (cache) => {
     const scan = await scanSkills(home);
     if (scan.root.error) throw new TranslationError("read-error", 409, scan.root.error);
+    const liveIds = new Set(scan.skills.map((skill) => skill.id));
+    const incomingIds = new Set(Object.keys(entries));
     for (const [id, entry] of Object.entries(entries)) {
       const current = cache.requests?.[id];
       if (!current || current.token !== entry.requestToken || current.hash !== entry.hash || scan.skills.find((skill) => skill.id === id)?.contentHash !== entry.hash || cache.entries[id]?.requestToken === entry.requestToken) continue;
       cache.entries[id] = { ...entry, updatedAt: Date.now() };
     }
+    pruneStaleCache(cache, liveIds, incomingIds);
   });
 };
 
@@ -951,9 +977,17 @@ var writeGroups = async (home, value) => {
   const file = groupsFile(home);
   try {
     const before = await readSnapshot(file);
-    const current = await readGroups(home);
+    let currentRevision = "missing";
+    if (before !== null) {
+      try {
+        normalizeGroupsFile(JSON.parse(before));
+        currentRevision = revisionOf(before);
+      } catch {
+        throw new GroupError("invalid-groups", 500, "\u5206\u7EC4\u914D\u7F6E\u6587\u4EF6\u635F\u574F\uFF1B\u539F\u6587\u4EF6\u672A\u4FEE\u6539\uFF08~/.config/openchamber/skills-manager/groups.json\uFF09\u3002");
+      }
+    }
     const expected = value.revision ?? "missing";
-    if (expected !== current.revision || revisionOf(before) !== current.revision) {
+    if (expected !== currentRevision) {
       throw new StoreConflict("\u5206\u7EC4\u914D\u7F6E\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u8BFB\u53D6\uFF1B\u539F\u6587\u4EF6\u672A\u8986\u76D6\u3002");
     }
     await replaceSnapshot(file, before, normalized);
@@ -1034,11 +1068,23 @@ var stringArrayField = (body, key) => {
   if (value.length > 200) throw new SkillsError("invalid-request", 400, `${key} \u6761\u76EE\u8FC7\u591A`);
   return value;
 };
+var tokenMatches = (header) => {
+  const expected = `Bearer ${token}`;
+  if (typeof header !== "string") return false;
+  const a = Buffer.from(header);
+  const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
+};
 var handle = async (req, res) => {
-  if (req.headers.authorization !== `Bearer ${token}`) {
+  if (!tokenMatches(req.headers.authorization)) {
     throw new SkillsError("unauthorized", 401, "unauthorized");
   }
-  const url = new URL(req.url ?? "/", "http://127.0.0.1");
+  let url;
+  try {
+    url = new URL(req.url ?? "/", "http://127.0.0.1");
+  } catch {
+    throw new SkillsError("invalid-request", 400, "\u8BF7\u6C42\u5730\u5740\u683C\u5F0F\u4E0D\u6B63\u786E");
+  }
   if (url.pathname === "/health" && req.method === "GET") {
     json(res, 200, { ok: true });
     return;
